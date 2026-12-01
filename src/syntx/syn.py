@@ -1439,7 +1439,7 @@ class SyNTo(nn.Module):
             from .core.kernels import (
                 exact_lncc_2sided_loss_and_grad_3d,
                 exact_mattes_mi_2sided_loss_and_grad_3d,
-                has_mps_shader_backend,
+                has_gpu_kernel_backend,
             )
             from .core.losses.cross_correlation import _get_window_count_views
             _fn0_cfg = getattr(active_loss_functions[0], 'config', None) if len(active_loss_functions) == 1 else None
@@ -1449,7 +1449,7 @@ class SyNTo(nn.Module):
             _common_fused_ok = bool(
                 dim == 3
                 and dtype == torch.float32
-                and has_mps_shader_backend(device)
+                and has_gpu_kernel_backend(device)
                 and _fn0_cfg is not None
                 and not use_analytical_gradients
                 and not dual_gradient_level

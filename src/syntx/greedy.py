@@ -625,10 +625,10 @@ class GreedyRegistrationModel(nn.Module):
                 and not bool(_loss_cfg_g.auto_mask)
                 and int(_loss_cfg_g.num_bins) >= 6
             ):
-                from .core.kernels import has_mps_shader_backend, prepack_fixed_parzen_sparse4
+                from .core.kernels import has_gpu_kernel_backend, prepack_fixed_parzen_sparse4
                 from .core.losses.mutual_information import mattes_sample_indices
 
-                if has_mps_shader_backend(fi_down.device):
+                if has_gpu_kernel_backend(fi_down.device):
                     with torch.no_grad():
                         f_flat_g = fi_down.float().reshape(-1)
                         if mask_down is not None:

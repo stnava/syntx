@@ -373,9 +373,9 @@ def batched_mattes_mi_loss_shared_fixed(
     min_i, max_i = float(fixed_range[0]), float(fixed_range[1])
     x_scaled = (I_batch - min_i) / (max_i - min_i + 1e-8) * 2.0 - 1.0
     if x_scaled.dtype == torch.float32 and int(num_bins) >= 6:
-        from ..kernels import RegisterParzenMattesMIFunction, has_mps_shader_backend
+        from ..kernels import RegisterParzenMattesMIFunction, has_gpu_kernel_backend
 
-        if has_mps_shader_backend(x_scaled.device):
+        if has_gpu_kernel_backend(x_scaled.device):
             fi_idx4, fi_w4 = _extract_sparse4_from_fixed_weights(fixed_weights)
             return RegisterParzenMattesMIFunction.apply(x_scaled, fi_idx4, fi_w4, int(num_bins), -1.0, 1.0, 2.0)
     chunk_sz = max(2048, min(16384, 65536 // max(1, int(I_batch.shape[0]))))
@@ -520,9 +520,9 @@ def mattes_mi_loss_core(
         and int(num_bins) >= 6
         and x.numel() >= 256
     ):
-        from ..kernels import RegisterParzenMattesMIFunction, has_mps_shader_backend, prepack_fixed_parzen_sparse4
+        from ..kernels import RegisterParzenMattesMIFunction, has_gpu_kernel_backend, prepack_fixed_parzen_sparse4
 
-        if has_mps_shader_backend(x.device):
+        if has_gpu_kernel_backend(x.device):
             if fixed_weights is not None:
                 fi_idx4, fi_w4 = _extract_sparse4_from_fixed_weights(fixed_weights)
             else:

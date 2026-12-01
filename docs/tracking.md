@@ -1,10 +1,21 @@
 # Tracking Summary
-current phase: v6.51.0 (`R59`: fast multi-modality `motion_correct_design` (`6.85x` overall on 5-modality ground-truth suite: `2.64x` BOLD, `3.63x` ASL, `13.48x` joint multi-shell DWI with `36.10 -> 0.22 mm` pose error fix, `8.19x` projected DWI, `6.93x` slow-flow; `2.01x` end-to-end on real clinical 4-D BOLD/PCASL/multi-shell DWI with `100%` frame convergence), frame-chunked 5-D multi-pose Newton + pentadiagonal banded Cholesky, single-pass L2-tiled `RegisterParzenMattesMIFunction`, zero-disk `.mat` chain handoff, and fused `prebuild_warp`; `R58` `joint_label_fusion_multi` & sparse `tabulate`)
-next WP: downstream cross-repo efficiency rollout (`antstorch` -> `antsxstructural` -> `antsxfunctional` -> `antsxbrainmapping`)
+current phase: v6.52.0 (`R60`: dual-backend NVIDIA CUDA NVRTC `torch.cuda._compile_kernel` + Apple MPS `torch.mps.compile_shader` fused 3-D registration kernels and zero-transpose strided separable 1-D Gaussian filter `fused_separable_gaussian_3d`; `R59`: fast multi-modality `motion_correct_design`)
+next WP: Wave-3 single-subject `antsxmm` end-to-end benchmark & cohort validation
 blockers: none
-active work: cross-repo efficiency rollout (`R59` complete)
-device: Apple Silicon MPS / CPU (macOS arm64)
-last updated: 2026-11-26
+active work: none (`R60` complete, v6.52.0 released 2026-12-01)
+device: Apple Silicon MPS / NVIDIA CUDA NVRTC / CPU
+last updated: 2026-12-01
+
+---
+
+## R60 (Dual-Backend NVIDIA CUDA NVRTC + Apple MPS Fused 3-D Registration Kernels & Zero-Transpose Separable 1-D Gaussian Filter; v6.52.0, 2026-12-01)
+- **Runtime NVRTC CUDA Kernel Backend & Full MPS-Parity 3-D Kernels (`src/syntx/core/kernels.py`, `src/syntx/{syn,greedy}.py`, `src/syntx/core/losses/mutual_information.py`)**:
+  - Added `has_cuda_nvrtc_backend`, `has_gpu_kernel_backend`, and `_get_cuda_kernel` via `torch.cuda._compile_kernel` (zero `nvcc` build-time dependency, zero external C++ header dependencies, dynamic `SYNTX_DISABLE_CUSTOM_KERNELS=1` toggle, and seamless single-warning fallback to ATen when NVRTC is unavailable).
+  - Implemented CUDA C++ twins with `gridDim.{y,z} <= 65535` grid-stride loops for every custom Metal shader in `syntx`: `physical_jac_det_3d` (`fused_jacobian_det_3d`), `box_mean_{x,y,z}_3d` (`fused_box_mean_3d`, `fused_box_mean_adjoint_3d`), `{affine_,}trilinear_warp_and_grad_3d` (`exact_lncc_1sided_affine_warp_loss_and_grad_3d`, `exact_lncc_2sided_loss_and_grad_3d`), `genericlabel_8corner_3d` (`fused_genericlabel_8corner_3d`, `0` label mismatches), `anderson_gram_blocks_m5` + `anderson_lincomb_m5` (`fused_anderson_step_m5`, deterministic `__shared__` tree reduction), and `parzen_joint_hist_{,2sided_}det_blocks_3d` + `parzen_mi_grad_{mv,2sided}_3d` (`RegisterParzenMattesMIFunction`, `exact_mattes_mi_1sided_affine_warp_loss_and_grad_3d`, `exact_mattes_mi_2sided_loss_and_grad_3d`).
+- **Zero-Transpose Dual-Backend Separable 3-D Gaussian Filter (`src/syntx/core/{kernels,smoothing}.py`)**:
+  - Added `_MSL_SEP_GAUSS_3D`, `_CUDA_SEP_GAUSS_3D`, and `fused_separable_gaussian_3d` executing strided Z/Y/X 1-D convolutions across both `channels_last=True` `(B, Z, Y, X, C)` and `channels_last=False` `(B, C, Z, Y, X)` layouts (`replicate` and `constant`/`zeros` modes) with zero `movedim`/`permute` transposes and zero `F.pad` copies (`< 5e-7` parity vs `F.conv1d`), wired into `separable_gaussian_filter` and `fast_separable_gaussian_filter`.
+- **Verification (`tests/test_cuda_mps_kernels.py`)**:
+  - Added host-compiled (`clang++ -O2 -std=c++17 -shared -pthread`) verification executing all 6 `_CUDA_*_3D` kernel modules through `_CudaKernel`'s exact `ctypes` ABI alongside Apple MPS hardware tests (`33 passed` on MPS+CPU; `214 passed, 6 skipped, 0 failed` across guard/kernel/smoothing/inverse/Mattes/greedy suites; `python3 -m antsxqc.lint src/syntx` -> `0 finding(s)`).
 
 ---
 

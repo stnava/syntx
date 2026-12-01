@@ -193,6 +193,21 @@ def fast_separable_gaussian_filter(
     if all(s <= 0.0 for s in sigma_list):
         return grid
 
+    need_grad = bool(torch.is_grad_enabled() and grid.requires_grad)
+    if num_spatial == 3 and dtype == torch.float32 and not need_grad:
+        from .kernels import fused_separable_gaussian_3d, has_gpu_kernel_backend
+
+        if has_gpu_kernel_backend(device):
+            kernels_zyx = [
+                gaussian_1d_compact(s, truncated=truncated, device=device, dtype=torch.float32)
+                for s in sigma_list
+            ]
+            fast_gpu = fused_separable_gaussian_3d(
+                grid, kernels_zyx, channels_last=True, mode="zeros"
+            )
+            if fast_gpu is not None:
+                return fast_gpu
+
     v = torch.movedim(grid, -1, 1)
     kernels = [gaussian_1d_compact(s, truncated=truncated, device=device, dtype=dtype) for s in sigma_list]
     v_filtered = separable_1d_filter(v, kernels)
@@ -295,6 +310,22 @@ def separable_gaussian_filter(
     _is_mps = hasattr(device, 'type') and device.type == 'mps'
 
     w_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+
+    # Fast GPU (MPS MSL & CUDA NVRTC) zero-transpose 3-D path:
+    # convolves strided z, y, x directly in-place on the native layout (zero movedim/permute/F.pad).
+    if num_spatial == 3 and dtype == torch.float32 and not need_grad and eff_mode in ('replicate', 'constant'):
+        from .kernels import fused_separable_gaussian_3d, has_gpu_kernel_backend
+
+        if has_gpu_kernel_backend(device):
+            kernels_zyx = [
+                get_cached_gaussian_kernel_1d(sig, device, torch.float32).view(-1) if sig > 0.0 else None
+                for sig in sigma_list
+            ]
+            fast_gpu = fused_separable_gaussian_3d(
+                grid, kernels_zyx, channels_last=channels_last, mode=eff_mode
+            )
+            if fast_gpu is not None:
+                return fast_gpu
 
     # Fast CPU 3-D path (when autograd is not active and mode is replicate/constant):
     # operate directly on the input layout via symmetric shifted-slice .add_ without movedim/conv3d.
