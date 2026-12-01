@@ -1440,6 +1440,8 @@ class SyNTo(nn.Module):
             from .core.kernels import (
                 exact_lncc_2sided_loss_and_grad_3d,
                 exact_mattes_mi_2sided_loss_and_grad_3d,
+                fused_in_bounds_pair_3d,
+                fused_syn_cfl_prepare_3d,
                 fused_vec3_affine_3d,
                 has_gpu_kernel_backend,
             )
@@ -1539,10 +1541,12 @@ class SyNTo(nn.Module):
                         _c_norm = physical_disp_to_normalized_fast(X_phys_img, _wl_ev, _M_nf_lvl, _b_nf_lvl)
                         _y_norm = physical_disp_to_normalized_fast(X_phys_img, _wr_ev, _M_mov_comp, _b_mov_comp)
                         del _wl_ev, _wr_ev
-                        _in_b = (
-                            ((_c_norm >= -1.0) & (_c_norm <= 1.0)).all(dim=-1)
-                            & ((_y_norm >= -1.0) & (_y_norm <= 1.0)).all(dim=-1)
-                        ).unsqueeze(1).to(dtype)
+                        _in_b = fused_in_bounds_pair_3d(_c_norm, _y_norm)
+                        if _in_b is None:
+                            _in_b = (
+                                ((_c_norm >= -1.0) & (_c_norm <= 1.0)).all(dim=-1)
+                                & ((_y_norm >= -1.0) & (_y_norm <= 1.0)).all(dim=-1)
+                            ).unsqueeze(1).to(dtype)
                         if _can_fused_2sided_lncc:
                             _val_l, _g_cn, _g_yn = exact_lncc_2sided_loss_and_grad_3d(
                                 I_curr, _c_norm, J_curr, _y_norm,
@@ -2313,14 +2317,6 @@ class SyNTo(nn.Module):
                         grad_l = self._apply_restriction(grad_l, inplace=True)
                         grad_r = self._apply_restriction(grad_r, inplace=True)
 
-                    from .core.inverse import _scaled_sq_sum
-                    sp_flat = curr_spacing_fixed_xyz.reshape(-1)
-                    max_norm_l = _scaled_sq_sum(grad_l, sp_flat, divide=True).amax().sqrt()
-                    max_norm_r = _scaled_sq_sum(grad_r, sp_flat, divide=True).amax().sqrt()
-                    
-                    if verbose >= 2:
-                        print(f"DEBUG PyTorch L{level_idx} E{epoch} max_norm_l: {float(max_norm_l)}, max_norm_r: {float(max_norm_r)}")
-                    
                     if isinstance(self.in_loop_inv_steps, (list, tuple)):
                         _lvl_inv_steps = int(self.in_loop_inv_steps[min(level_idx, len(self.in_loop_inv_steps) - 1)])
                     else:
@@ -2341,76 +2337,106 @@ class SyNTo(nn.Module):
                         or (epoch == curr_syn_epochs - 1)
                     )
                     if optimizer_type == 'cfl':
-                        # ITK: scaledUpdate = (learningRate / maxNorm) * gradient
-                        # gradient is in mm, maxNorm is in voxels, so result is in mm
                         effective_cfl = float(level_cfl_voxels)
-                        max_norm_l_safe = max_norm_l if use_analytical_gradients else torch.clamp(max_norm_l, min=1e-8)
-                        max_norm_r_safe = max_norm_r if use_analytical_gradients else torch.clamp(max_norm_r, min=1e-8)
-                        # Device-side select instead of ``if tensor > x`` (a host sync): zero step
-                        # for a zero gradient, ITK scaling otherwise.
-                        scale_l = torch.where(max_norm_l > 1e-12, effective_cfl / max_norm_l_safe,
-                                              torch.zeros_like(max_norm_l))
-                        scale_r = torch.where(max_norm_r > 1e-12, effective_cfl / max_norm_r_safe,
-                                              torch.zeros_like(max_norm_r))
-                        delta_l = (grad_l if grad_l.is_contiguous() else grad_l.contiguous()).mul_(scale_l)
-                        del grad_l
-                        delta_r = (grad_r if grad_r.is_contiguous() else grad_r.contiguous()).mul_(scale_r)
-                        del grad_r
-
-                        # Antisymmetric velocity projection: remove common-mode drift
-                        # delta_l_anti = 0.5 * (delta_l - delta_r), delta_r_anti = -delta_l_anti
-                        if getattr(self, 'antisymmetric', True):
-                            delta_l.sub_(delta_r).mul_(0.5)
-                            delta_r.copy_(delta_l).neg_()
-
-                        # syntx default is now lagrangian due to fundamental PyTorch
-                        # coordinate-frame smoothing limitations in the Eulerian formulation
-                        # that prevent guaranteed diffeomorphic 0.0% grid folding.
-                        if getattr(self, 'formulation', 'lagrangian') == 'lagrangian':
-                            # Lagrangian Pullback (GEMINI.md): φ_new = φ_old - u ∘ (Id + φ_old)
-                            # Uses SUBTRACTION to enforce correct velocity field pullback
-                            # direction for gradient descent (delta points uphill).
-                            coords_norm_l = physical_disp_to_normalized_fast(
-                                X_phys, warp_l2r, _M_cfl_lvl, _b_cfl_lvl
+                        _is_lagrangian = getattr(self, 'formulation', 'lagrangian') == 'lagrangian'
+                        _is_anti = bool(getattr(self, 'antisymmetric', True))
+                        _cfl_prep = (
+                            fused_syn_cfl_prepare_3d(
+                                grad_l,
+                                grad_r,
+                                X_phys,
+                                warp_l2r,
+                                warp_r2l,
+                                curr_spacing_fixed,
+                                effective_cfl,
+                                _M_cfl_lvl,
+                                _b_cfl_lvl,
+                                antisymmetric=_is_anti,
+                                lagrangian=_is_lagrangian,
+                                use_analytical_gradients=use_analytical_gradients,
                             )
-                            # Pull back the velocity field u (delta_l) to the current configuration
-                            delta_l_pb = F.grid_sample(delta_l.movedim(-1, 1), coords_norm_l, padding_mode='border', align_corners=True).movedim(1, -1)
-                            del coords_norm_l, delta_l
-                            with torch.no_grad():
+                            if (dim == 3 and verbose < 2)
+                            else None
+                        )
+                        if _cfl_prep is not None:
+                            del grad_l, grad_r
+                            delta_l_out, delta_r_out, coords_norm_l, coords_norm_r = _cfl_prep
+                            if _is_lagrangian:
+                                delta_l_pb = F.grid_sample(delta_l_out, coords_norm_l, padding_mode='border', align_corners=True).movedim(1, -1)
+                                del coords_norm_l, delta_l_out
                                 warp_l2r.sub_(delta_l_pb)
-                            del delta_l_pb
-                            
-                            coords_norm_r = physical_disp_to_normalized_fast(
-                                X_phys, warp_r2l, _M_cfl_lvl, _b_cfl_lvl
-                            )
-                            delta_r_pb = F.grid_sample(delta_r.movedim(-1, 1), coords_norm_r, padding_mode='border', align_corners=True).movedim(1, -1)
-                            del coords_norm_r, delta_r
-                            with torch.no_grad():
+                                del delta_l_pb
+
+                                delta_r_pb = F.grid_sample(delta_r_out, coords_norm_r, padding_mode='border', align_corners=True).movedim(1, -1)
+                                del coords_norm_r, delta_r_out
                                 warp_r2l.sub_(delta_r_pb)
-                            del delta_r_pb
+                                del delta_r_pb
+                            else:
+                                warp_l2r_sampled = F.grid_sample(warp_l2r.movedim(-1, 1), coords_norm_l, padding_mode='border', align_corners=True).movedim(1, -1)
+                                del coords_norm_l
+                                warp_l2r.copy_(warp_l2r_sampled - delta_l_out)
+                                del warp_l2r_sampled, delta_l_out
+
+                                warp_r2l_sampled = F.grid_sample(warp_r2l.movedim(-1, 1), coords_norm_r, padding_mode='border', align_corners=True).movedim(1, -1)
+                                del coords_norm_r
+                                warp_r2l.copy_(warp_r2l_sampled - delta_r_out)
+                                del warp_r2l_sampled, delta_r_out
                         else:
-                            # SyN composition (Eulerian right-composition): φ_new = φ_old ∘ (Id - δ) - δ
-                            # Note: PyTorch fixed-space smoothing bounds ∇_x δ, not ∇_y δ,
-                            # causing 0.01-0.07% grid folding. Use Lagrangian instead.
-                            coords_phys_l = X_phys - delta_l
-                            coords_norm_l = physical_to_normalized_torch_cached(
-                                coords_phys_l, fixed_shape_t, fixed_spacing_t, fixed_origin_t, fixed_direction_t
-                            )
-                            del coords_phys_l
-                            warp_l2r_sampled = F.grid_sample(warp_l2r.movedim(-1, 1), coords_norm_l, padding_mode='border', align_corners=True).movedim(1, -1)
-                            del coords_norm_l
-                            warp_l2r.copy_(warp_l2r_sampled - delta_l)
-                            del warp_l2r_sampled, delta_l
-                            
-                            coords_phys_r = X_phys - delta_r
-                            coords_norm_r = physical_to_normalized_torch_cached(
-                                coords_phys_r, fixed_shape_t, fixed_spacing_t, fixed_origin_t, fixed_direction_t
-                            )
-                            del coords_phys_r
-                            warp_r2l_sampled = F.grid_sample(warp_r2l.movedim(-1, 1), coords_norm_r, padding_mode='border', align_corners=True).movedim(1, -1)
-                            del coords_norm_r
-                            warp_r2l.copy_(warp_r2l_sampled - delta_r)
-                            del warp_r2l_sampled, delta_r
+                            from .core.inverse import _scaled_sq_sum
+                            sp_flat = curr_spacing_fixed_xyz.reshape(-1)
+                            max_norm_l = _scaled_sq_sum(grad_l, sp_flat, divide=True).amax().sqrt()
+                            max_norm_r = _scaled_sq_sum(grad_r, sp_flat, divide=True).amax().sqrt()
+                            if verbose >= 2:
+                                print(f"DEBUG PyTorch L{level_idx} E{epoch} max_norm_l: {float(max_norm_l)}, max_norm_r: {float(max_norm_r)}")
+                            max_norm_l_safe = max_norm_l if use_analytical_gradients else torch.clamp(max_norm_l, min=1e-8)
+                            max_norm_r_safe = max_norm_r if use_analytical_gradients else torch.clamp(max_norm_r, min=1e-8)
+                            scale_l = torch.where(max_norm_l > 1e-12, effective_cfl / max_norm_l_safe,
+                                                  torch.zeros_like(max_norm_l))
+                            scale_r = torch.where(max_norm_r > 1e-12, effective_cfl / max_norm_r_safe,
+                                                  torch.zeros_like(max_norm_r))
+                            delta_l = (grad_l if grad_l.is_contiguous() else grad_l.contiguous()).mul_(scale_l)
+                            del grad_l
+                            delta_r = (grad_r if grad_r.is_contiguous() else grad_r.contiguous()).mul_(scale_r)
+                            del grad_r
+
+                            if _is_anti:
+                                delta_l.sub_(delta_r).mul_(0.5)
+                                delta_r.copy_(delta_l).neg_()
+
+                            if _is_lagrangian:
+                                coords_norm_l = physical_disp_to_normalized_fast(
+                                    X_phys, warp_l2r, _M_cfl_lvl, _b_cfl_lvl
+                                )
+                                delta_l_pb = F.grid_sample(delta_l.movedim(-1, 1), coords_norm_l, padding_mode='border', align_corners=True).movedim(1, -1)
+                                del coords_norm_l, delta_l
+                                with torch.no_grad():
+                                    warp_l2r.sub_(delta_l_pb)
+                                del delta_l_pb
+                                
+                                coords_norm_r = physical_disp_to_normalized_fast(
+                                    X_phys, warp_r2l, _M_cfl_lvl, _b_cfl_lvl
+                                )
+                                delta_r_pb = F.grid_sample(delta_r.movedim(-1, 1), coords_norm_r, padding_mode='border', align_corners=True).movedim(1, -1)
+                                del coords_norm_r, delta_r
+                                with torch.no_grad():
+                                    warp_r2l.sub_(delta_r_pb)
+                                del delta_r_pb
+                            else:
+                                coords_norm_l = physical_disp_to_normalized_fast(
+                                    X_phys, delta_l, _M_cfl_lvl, _b_cfl_lvl, subtract=True
+                                )
+                                warp_l2r_sampled = F.grid_sample(warp_l2r.movedim(-1, 1), coords_norm_l, padding_mode='border', align_corners=True).movedim(1, -1)
+                                del coords_norm_l
+                                warp_l2r.copy_(warp_l2r_sampled - delta_l)
+                                del warp_l2r_sampled, delta_l
+                                
+                                coords_norm_r = physical_disp_to_normalized_fast(
+                                    X_phys, delta_r, _M_cfl_lvl, _b_cfl_lvl, subtract=True
+                                )
+                                warp_r2l_sampled = F.grid_sample(warp_r2l.movedim(-1, 1), coords_norm_r, padding_mode='border', align_corners=True).movedim(1, -1)
+                                del coords_norm_r
+                                warp_r2l.copy_(warp_r2l_sampled - delta_r)
+                                del warp_r2l_sampled, delta_r
 
                         # Removed ITK-standard Dirichlet zero boundary enforcement after composition
                         # to prevent massive gradient-exploding discontinuities at the boundary.
@@ -2580,43 +2606,35 @@ class SyNTo(nn.Module):
                             
                         # Eulerian or Lagrangian pullback composition
                         if getattr(self, 'formulation', 'lagrangian') == 'lagrangian':
-                            coords_phys_l = X_phys + warp_l2r
-                            coords_norm_l = physical_to_normalized_torch_cached(
-                                coords_phys_l, fixed_shape_t, fixed_spacing_t, fixed_origin_t, fixed_direction_t
+                            coords_norm_l = physical_disp_to_normalized_fast(
+                                X_phys, warp_l2r, _M_cfl_lvl, _b_cfl_lvl
                             )
-                            del coords_phys_l
                             delta_l_pb = F.grid_sample(delta_l.movedim(-1, 1), coords_norm_l, padding_mode='border', align_corners=True).movedim(1, -1)
                             del coords_norm_l, delta_l
                             with torch.no_grad():
                                 warp_l2r.sub_(delta_l_pb)
                             del delta_l_pb
                             
-                            coords_phys_r = X_phys + warp_r2l
-                            coords_norm_r = physical_to_normalized_torch_cached(
-                                coords_phys_r, fixed_shape_t, fixed_spacing_t, fixed_origin_t, fixed_direction_t
+                            coords_norm_r = physical_disp_to_normalized_fast(
+                                X_phys, warp_r2l, _M_cfl_lvl, _b_cfl_lvl
                             )
-                            del coords_phys_r
                             delta_r_pb = F.grid_sample(delta_r.movedim(-1, 1), coords_norm_r, padding_mode='border', align_corners=True).movedim(1, -1)
                             del coords_norm_r, delta_r
                             with torch.no_grad():
                                 warp_r2l.sub_(delta_r_pb)
                             del delta_r_pb
                         else:
-                            coords_phys_l = X_phys - delta_l
-                            coords_norm_l = physical_to_normalized_torch_cached(
-                                coords_phys_l, fixed_shape_t, fixed_spacing_t, fixed_origin_t, fixed_direction_t
+                            coords_norm_l = physical_disp_to_normalized_fast(
+                                X_phys, delta_l, _M_cfl_lvl, _b_cfl_lvl, subtract=True
                             )
-                            del coords_phys_l
                             warp_l2r_sampled = F.grid_sample(warp_l2r.movedim(-1, 1), coords_norm_l, padding_mode='border', align_corners=True).movedim(1, -1)
                             del coords_norm_l
                             warp_l2r.copy_(warp_l2r_sampled - delta_l)
                             del warp_l2r_sampled, delta_l
                             
-                            coords_phys_r = X_phys - delta_r
-                            coords_norm_r = physical_to_normalized_torch_cached(
-                                coords_phys_r, fixed_shape_t, fixed_spacing_t, fixed_origin_t, fixed_direction_t
+                            coords_norm_r = physical_disp_to_normalized_fast(
+                                X_phys, delta_r, _M_cfl_lvl, _b_cfl_lvl, subtract=True
                             )
-                            del coords_phys_r
                             warp_r2l_sampled = F.grid_sample(warp_r2l.movedim(-1, 1), coords_norm_r, padding_mode='border', align_corners=True).movedim(1, -1)
                             del coords_norm_r
                             warp_r2l.copy_(warp_r2l_sampled - delta_r)
@@ -3472,7 +3490,7 @@ class SyNTo(nn.Module):
 # TypeError): registration-level, fit-level and B-spline-operator options.
 SYN_ADVANCED_OPTIONS = frozenset({
     # registration()
-    'alpha', 'boundary_suppression_thresh', 'cohort_type', 'device', 'dof', 'dual_gradient',
+    'alpha', 'auto_crop', 'auto_crop_clearance_mm', 'boundary_suppression_thresh', 'cohort_type', 'device', 'dof', 'dual_gradient',
     'dual_gradient_weight', 'fixed_mask', 'formulation', 'gaussian_sigma', 'guided', 'guided_weight',
     'image_grad_clip', 'in_memory', 'initial_grid', 'inverse_method', 'inverse_steps',
     'kernel_type', 'learning_rate', 'metric_chunks', 'metric_weights', 'mind_offsets', 'mind_patch_size',
@@ -3555,6 +3573,8 @@ def registration(
     write_transforms=True,
     initial_warp=None,
     initial_inverse_warp=None,
+    auto_crop=False,
+    auto_crop_clearance_mm=40.0,
     **kwargs
 ):
     """
@@ -4028,6 +4048,8 @@ def registration(
             verbose=verbose,
             device=kwargs.pop('device', None),
             restrict_transformation=restrict_transformation,
+            auto_crop=auto_crop,
+            auto_crop_clearance_mm=auto_crop_clearance_mm,
             **kwargs
         )
     dof_req = kwargs.get('dof', None)
@@ -4151,6 +4173,89 @@ def registration(
         elastic_sigma_actual = math.sqrt(total_sigma) if total_sigma > 0 else 0.0
     
     # 3. Initialize and fit the model
+    _orig_fixed_primary = fixed_primary
+    _orig_moving_primary = moving_primary
+    _syn_crop_plan_f = None
+    _syn_crop_plan_m = None
+    _saved_full_mask_kw = {}
+    if (
+        bool(auto_crop)
+        and backend == 'pytorch'
+        and not is_linear_only
+        and sum(reg_iterations) > 0
+        and initial_grid is None
+        and not bool(resolved_init is not None and resolved_init.has_initial_warp)
+    ):
+        from .spatial import _slice_pad_ants_image, plan_safe_registration_crop
+
+        _ac_m_phys = resolved_init.M_phys if (resolved_init is not None and resolved_init.has_linear_affine) else None
+        _ac_t_phys = resolved_init.t_phys if (resolved_init is not None and resolved_init.has_linear_affine) else None
+        _ac_fmask = kwargs.get('fixed_mask', kwargs.get('mask', None))
+        _syn_crop_plan_f = plan_safe_registration_crop(
+            fixed_primary,
+            moving_primary,
+            M_phys=_ac_m_phys,
+            t_phys=_ac_t_phys,
+            mask=_ac_fmask,
+            min_clearance_mm=float(auto_crop_clearance_mm),
+        )
+        if _ac_m_phys is not None and _ac_t_phys is not None:
+            try:
+                _ac_m_inv = np.linalg.inv(np.asarray(_ac_m_phys, dtype=np.float64))
+                _ac_t_inv = -(_ac_m_inv @ np.asarray(_ac_t_phys, dtype=np.float64).reshape(-1))
+                _syn_crop_plan_m = plan_safe_registration_crop(
+                    moving_primary,
+                    fixed_primary,
+                    M_phys=_ac_m_inv,
+                    t_phys=_ac_t_inv,
+                    min_clearance_mm=float(auto_crop_clearance_mm),
+                )
+            except np.linalg.LinAlgError:
+                _syn_crop_plan_m = None
+        else:
+            _syn_crop_plan_m = plan_safe_registration_crop(
+                moving_primary,
+                fixed_primary,
+                min_clearance_mm=float(auto_crop_clearance_mm),
+            )
+
+        if _syn_crop_plan_f is not None:
+            _st_f = np.asarray(_syn_crop_plan_f['idx_start'], dtype=np.int64)
+            _ns_f = np.asarray(_syn_crop_plan_f['new_shape'], dtype=np.int64)
+            if isinstance(fixed, (list, tuple)):
+                fixed = [_slice_pad_ants_image(im, dim, _st_f, _ns_f, 0.0) for im in fixed]
+                fixed_primary = fixed[0]
+            else:
+                fixed = _slice_pad_ants_image(fixed, dim, _st_f, _ns_f, 0.0)
+                fixed_primary = fixed
+            grid_shape = fixed_primary.shape
+            for _mk in ('fixed_mask', 'mask'):
+                if _mk in kwargs and kwargs[_mk] is not None and hasattr(kwargs[_mk], 'numpy'):
+                    _saved_full_mask_kw[_mk] = kwargs[_mk]
+                    kwargs[_mk] = _slice_pad_ants_image(kwargs[_mk], dim, _st_f, _ns_f, 0.0)
+            if _pre_raw_zyx is not None:
+                _sl_f_zyx = tuple(slice(int(_st_f[dim - 1 - ax]), int(_st_f[dim - 1 - ax] + _ns_f[dim - 1 - ax])) for ax in range(dim))
+                _pre_raw_zyx = (_pre_raw_zyx[0][(..., *_sl_f_zyx)].contiguous(), _pre_raw_zyx[1])
+            if _mind_gpu_pair is not None and dim == 3:
+                _sl_f_xyz = tuple(slice(int(_st_f[ax]), int(_st_f[ax] + _ns_f[ax])) for ax in range(3))
+                _mind_gpu_pair = (_mind_gpu_pair[0][(slice(None), slice(None), *_sl_f_xyz)].contiguous(), _mind_gpu_pair[1])
+
+        if _syn_crop_plan_m is not None:
+            _st_m = np.asarray(_syn_crop_plan_m['idx_start'], dtype=np.int64)
+            _ns_m = np.asarray(_syn_crop_plan_m['new_shape'], dtype=np.int64)
+            if isinstance(moving_reg, (list, tuple)):
+                moving_reg = [_slice_pad_ants_image(im, dim, _st_m, _ns_m, 0.0) for im in moving_reg]
+                moving_primary = moving_reg[0]
+            else:
+                moving_reg = _slice_pad_ants_image(moving_reg, dim, _st_m, _ns_m, 0.0)
+                moving_primary = moving_reg
+            if _pre_raw_zyx is not None:
+                _sl_m_zyx = tuple(slice(int(_st_m[dim - 1 - ax]), int(_st_m[dim - 1 - ax] + _ns_m[dim - 1 - ax])) for ax in range(dim))
+                _pre_raw_zyx = (_pre_raw_zyx[0], _pre_raw_zyx[1][(..., *_sl_m_zyx)].contiguous())
+            if _mind_gpu_pair is not None and dim == 3:
+                _sl_m_xyz = tuple(slice(int(_st_m[ax]), int(_st_m[ax] + _ns_m[ax])) for ax in range(3))
+                _mind_gpu_pair = (_mind_gpu_pair[0], _mind_gpu_pair[1][(slice(None), slice(None), *_sl_m_xyz)].contiguous())
+
     perm = [0, 1] + list(range(dim + 1, 1, -1))
     grid_shape_zyx = tuple(reversed(grid_shape))
     use_analytical = kwargs.get('use_analytical_gradients', kwargs.get('use_ants_pseudo_gradient', False))
@@ -4244,7 +4349,7 @@ def registration(
         'optimizer_type', 'optimizer_lr', 'interpolator', 'initial_transform', 'fixed_spacing',
         'fixed_origin', 'fixed_direction', 'moving_spacing', 'moving_origin', 'moving_direction',
         'smoothing_sigmas', 'inv_refresh_every', 'polish_inv_steps', 'polish_inv_tol',
-        'compose_polish_tol'
+        'compose_polish_tol', 'auto_crop', 'auto_crop_clearance_mm'
     )}
     _eff_compose_polish_tol = (
         0.0 if (midpoint_only and kwargs.get('outprefix', None) is None) else compose_polish_tol
@@ -4459,6 +4564,52 @@ def registration(
                     affine_inv_file = tempfile.NamedTemporaryFile(suffix='.mat', delete=False).name
                 tx_fwd, tx_inv = export_ants_affine_transform(M_phys_export, t_phys_export, dim=dim, filename=affine_file)
                 ants.write_transform(tx_inv, affine_inv_file)
+
+    if _syn_crop_plan_f is not None or _syn_crop_plan_m is not None:
+        for _mk, _mv in _saved_full_mask_kw.items():
+            kwargs[_mk] = _mv
+        fixed_primary = _orig_fixed_primary
+        moving_primary = _orig_moving_primary
+        _syn_fix_unit_t = None
+        _syn_mov_unit_t = None
+        if _syn_crop_plan_f is not None and backend == 'pytorch':
+            import torch
+            from .spatial import uncrop_displacement_tensor_zyx
+
+            _taper_syn = 0 if bool(getattr(model, 'stationary_boundary', True)) else 8
+            _full_sh = _orig_fixed_primary.shape
+            _st_xyz = _syn_crop_plan_f['idx_start']
+            with torch.no_grad():
+                _ptr_map = {}
+                for _w_attr in (
+                    'warp_l2r',
+                    'warp_r2l',
+                    'warp_l2r_inv',
+                    'warp_r2l_inv',
+                    'midpoint_warp_l2r',
+                    'midpoint_warp_r2l',
+                    'midpoint_warp_l2r_inv',
+                    'midpoint_warp_r2l_inv',
+                ):
+                    _p_val = getattr(model, _w_attr, None)
+                    if _p_val is not None:
+                        _d_ptr = _p_val.data.data_ptr()
+                        if _d_ptr in _ptr_map:
+                            _new_t = _ptr_map[_d_ptr]
+                        else:
+                            _new_t = uncrop_displacement_tensor_zyx(
+                                _p_val.data, _full_sh, _st_xyz, taper_vox=_taper_syn
+                            )
+                            _ptr_map[_d_ptr] = _new_t
+                        _new_p = torch.nn.Parameter(_new_t, requires_grad=False)
+                        _new_p.is_physical = getattr(_p_val, 'is_physical', True)
+                        setattr(model, _w_attr, _new_p)
+                model.grid_shape = tuple(reversed(_full_sh))
+                model.origin = list(_orig_fixed_primary.origin)
+                if total_fwd_deformable is not None:
+                    total_fwd_deformable = model.warp_l2r.data
+                if total_inv_deformable is not None:
+                    total_inv_deformable = model.warp_r2l.data
 
     fwd_warp_image = None
     inv_warp_image = None

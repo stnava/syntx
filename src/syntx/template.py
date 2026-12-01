@@ -137,8 +137,9 @@ def _transport_warm_warps_to_next_template(
     from .core.grid import sample_field_cf
     from .spatial import (
         get_physical_grid_torch,
+        get_physical_to_normalized_affine,
+        physical_disp_to_normalized_fast,
         physical_to_normalized_disp,
-        physical_to_normalized_torch_cached,
         reverse_metadata,
     )
 
@@ -151,11 +152,12 @@ def _transport_warm_warps_to_next_template(
     dir_t = torch.tensor(dir_rev, device=dev, dtype=torch.float32)
 
     with torch.no_grad():
+        M_norm_w, b_norm_w = get_physical_to_normalized_affine(shape_t, sp_t, org_t, dir_t)
         X_phys = get_physical_grid_torch(
             spatial_zyx, xavg.spacing, xavg.origin, xavg.direction, device=dev, dtype=torch.float32
         )
-        coords_norm = physical_to_normalized_torch_cached(
-            X_phys + step_disp_zyx, shape_t, sp_t, org_t, dir_t
+        coords_norm = physical_disp_to_normalized_fast(
+            X_phys, step_disp_zyx, M_norm_w, b_norm_w
         )
         del X_phys
         out_norm: List[Optional[Any]] = []

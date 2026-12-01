@@ -438,7 +438,7 @@ class GeodesicShootingModel(nn.Module):
             
         v0_smooth = self.apply_green_operator(v_up, target_shape, spacing_zyx)
         if self.n_steps <= 0:
-            return torch.zeros_like(phys_grid)
+            return torch.zeros_like(v_up)
 
         if _norm_cache is not None:
             M_norm, b_norm, u_id = _norm_cache
@@ -452,7 +452,7 @@ class GeodesicShootingModel(nn.Module):
             u_id = (phys_grid.view(-1, self.dim) @ M_norm + b_norm).view(phys_grid.shape)
 
         def _to_norm(disp_phys):
-            return u_id + (disp_phys.view(-1, self.dim) @ M_norm).view(disp_phys.shape)
+            return u_id + (disp_phys.reshape(-1, self.dim) @ M_norm).view(disp_phys.shape)
 
         if self.transport_mode == 'transport':
             # sample_field_cf(v0_cf, grid) = grid_sample_nd(v0_cf, grid).movedim(1,-1)
@@ -461,7 +461,7 @@ class GeodesicShootingModel(nn.Module):
             v0_cf = torch.movedim(v0_smooth, -1, 1)   # channel-first for repeated sampling
             sol = str(self.solver).lower()
             if sol in ('midpoint', 'rk2', 'heun'):
-                disp = torch.zeros_like(phys_grid)
+                disp = torch.zeros_like(v0_smooth)
                 for step in range(self.n_steps):
                     k1 = v0_smooth if step == 0 else sample_field_cf(v0_cf, _to_norm(disp))
                     phi_norm_2 = _to_norm(disp + (0.5 * dt) * k1)
@@ -469,7 +469,7 @@ class GeodesicShootingModel(nn.Module):
                     disp = disp + dt * k2
                 return disp
             elif sol == 'rk4':
-                disp = torch.zeros_like(phys_grid)
+                disp = torch.zeros_like(v0_smooth)
                 for step in range(self.n_steps):
                     k1 = v0_smooth if step == 0 else sample_field_cf(v0_cf, _to_norm(disp))
                     phi_norm_2 = _to_norm(disp + (0.5 * dt) * k1)
@@ -490,7 +490,7 @@ class GeodesicShootingModel(nn.Module):
                     from torch.utils.checkpoint import checkpoint
 
                     def _shoot_step(curr_disp, v_cf_arg, m_n, u_i):
-                        phi_n = u_i + (curr_disp.view(-1, self.dim) @ m_n).view(curr_disp.shape)
+                        phi_n = u_i + (curr_disp.reshape(-1, self.dim) @ m_n).view(curr_disp.shape)
                         return curr_disp + dt * sample_field_cf(v_cf_arg, phi_n)
 
                     for _ in range(1, self.n_steps):
@@ -502,7 +502,7 @@ class GeodesicShootingModel(nn.Module):
                         disp = disp + dt * v_sampled
                 return disp
 
-        disp = torch.zeros_like(phys_grid)
+        disp = torch.zeros_like(v0_smooth)
         v = v0_smooth
         for step in range(self.n_steps):
             v_sampled = v if step == 0 else sample_field_cf(torch.movedim(v, -1, 1), _to_norm(disp))
@@ -579,6 +579,9 @@ class GeodesicShootingModel(nn.Module):
             T_grid, target_shape_f, curr_spacing_f, self.origin, self.direction,
             target_shape_m, curr_spacing_m, self.moving_origin, self.moving_direction,
         )
+        M_mov_comp = (M_phys_zyx.t() @ M_m_norm).contiguous()
+        b_mov_comp = (t_phys_zyx @ M_m_norm + b_m_norm).contiguous()
+        u_id_mov = physical_to_normalized_fast(phys_grid_f, M_mov_comp, b_mov_comp)
         return {
             "phys_grid_f": phys_grid_f,
             "spacing_rev_f": spacing_rev_f,
@@ -591,6 +594,9 @@ class GeodesicShootingModel(nn.Module):
             "b_m_norm": b_m_norm,
             "M_phys_zyx": M_phys_zyx,
             "t_phys_zyx": t_phys_zyx,
+            "M_mov_comp": M_mov_comp,
+            "b_mov_comp": b_mov_comp,
+            "u_id_mov": u_id_mov,
         }
 
     def forward(
@@ -628,6 +634,9 @@ class GeodesicShootingModel(nn.Module):
         b_m_norm = ctx["b_m_norm"]
         M_phys_zyx = ctx["M_phys_zyx"]
         t_phys_zyx = ctx["t_phys_zyx"]
+        M_mov_comp = ctx.get("M_mov_comp")
+        u_id_mov = ctx.get("u_id_mov")
+        u_id_f = norm_cache_f[2]
         ig_lvl = ctx.get("ig_lvl", None)
         if ig_lvl is None:
             ig_attr = getattr(self, 'initial_grid', None)
@@ -635,42 +644,50 @@ class GeodesicShootingModel(nn.Module):
                 ig_dev = ig_attr.to(device=device, dtype=dtype)
                 ig_lvl = ig_dev if tuple(ig_dev.shape[1:-1]) == target_shape_f else resize_field(ig_dev, list(target_shape_f))
 
-        # 1. Forward shooting (+v0_fwd) -> warp moving to fixed space
-        disp_fwd = self.shoot(
-            self.velocity_0_fwd, target_shape_f, spacing_rev_f, phys_grid_f, meta_f, _norm_cache=norm_cache_f
+        # 1. Batched forward (+v0_fwd) and inverse (+v0_inv) shooting -> 1x Green operator FFT & 1x B=2 ODE loop
+        v0_inv_param = self.velocity_0_inv if (self.symmetric and self.velocity_0_inv is not None) else -self.velocity_0_fwd
+        disp_both = self.shoot(
+            torch.cat([self.velocity_0_fwd, v0_inv_param], dim=0),
+            target_shape_f,
+            spacing_rev_f,
+            phys_grid_f,
+            meta_f,
+            _norm_cache=norm_cache_f,
         )
+        disp_fwd, disp_inv = disp_both[0:1], disp_both[1:2]
+        del disp_both
+
+        phi_fwd_pure_norm = None
         if ig_lvl is not None:
-            phi_m_fixed_norm = physical_to_normalized_fast(phys_grid_f + disp_fwd, M_f_norm, b_f_norm)
-            phi_norm_fwd = compose_grids(ig_lvl, phi_m_fixed_norm)
+            phi_fwd_pure_norm = u_id_f + (disp_fwd.reshape(-1, self.dim) @ M_f_norm).view(disp_fwd.shape)
+            phi_norm_fwd = compose_grids(ig_lvl, phi_fwd_pure_norm)
+        elif M_mov_comp is not None and u_id_mov is not None:
+            phi_norm_fwd = u_id_mov + (disp_fwd.reshape(-1, self.dim) @ M_mov_comp).view(disp_fwd.shape)
         else:
             phi_moving = (phys_grid_f + disp_fwd) @ M_phys_zyx.t() + t_phys_zyx
             phi_norm_fwd = physical_to_normalized_fast(phi_moving, M_m_norm, b_m_norm)
-        moving_warped = grid_sample_nd(moving_image, phi_norm_fwd, mode='bilinear', padding_mode='zeros')
-
-        # 2. Inverse shooting (+v0_inv)
-        v0_inv_param = self.velocity_0_inv if (self.symmetric and self.velocity_0_inv is not None) else -self.velocity_0_fwd
-        disp_inv = self.shoot(
-            v0_inv_param, target_shape_f, spacing_rev_f, phys_grid_f, meta_f, _norm_cache=norm_cache_f
-        )
 
         # Prealigned moving on reference grid (reuse level-cached tensor when affine is frozen)
         if _prealigned_moving is not None:
             moving_aff = _prealigned_moving
         elif ig_lvl is not None:
             moving_aff = grid_sample_nd(moving_image, ig_lvl, mode='bilinear', padding_mode='zeros')
+        elif u_id_mov is not None:
+            moving_aff = grid_sample_nd(moving_image, u_id_mov, mode='bilinear', padding_mode='zeros')
         else:
             phi_m_aff = phys_grid_f @ M_phys_zyx.t() + t_phys_zyx
             phi_m_aff_norm = physical_to_normalized_fast(phi_m_aff, M_m_norm, b_m_norm)
             moving_aff = grid_sample_nd(moving_image, phi_m_aff_norm, mode='bilinear', padding_mode='zeros')
 
-        # Deformed fixed on reference grid
-        phi_fixed = phys_grid_f + disp_inv
-        phi_norm_fixed = physical_to_normalized_fast(phi_fixed, M_f_norm, b_f_norm)
-        fixed_warped = grid_sample_nd(fixed_image, phi_norm_fixed, mode='bilinear', padding_mode='zeros')
+        # Deformed fixed coordinate grid on reference domain
+        phi_norm_fixed = u_id_f + (disp_inv.reshape(-1, self.dim) @ M_f_norm).view(disp_inv.shape)
 
         metric_to_use = similarity_metric if similarity_metric is not None else self.similarity_metric
+        m_low_str = str(metric_to_use).strip().lower()
 
         if self.bootstrap_mode == 'antithetic' and self.bootstrap_jitter_scale > 0 and self.training:
+            moving_warped = grid_sample_nd(moving_image, phi_norm_fwd, mode='bilinear', padding_mode='zeros')
+            fixed_warped = grid_sample_nd(fixed_image, phi_norm_fixed, mode='bilinear', padding_mode='zeros')
             # Unbiased antithetic coordinate triplet
             w0 = self.bootstrap_orig_weight
             s_jitter = self.bootstrap_jitter_scale
@@ -719,15 +736,54 @@ class GeodesicShootingModel(nn.Module):
             loss_fwd = w0 * loss_fwd_0 + 0.5 * (1.0 - w0) * (loss_fwd_p + loss_fwd_m)
             loss_inv = w0 * loss_inv_0 + 0.5 * (1.0 - w0) * (loss_inv_p + loss_inv_m)
         else:
-            loss_fwd = self._eval_similarity(fixed_image, moving_warped, metric_to_use, lncc_window_size=lncc_window_size)
-            loss_inv = self._eval_similarity(moving_aff, fixed_warped, metric_to_use, lncc_window_size=lncc_window_size)
+            use_fast_lncc = False
+            if (
+                self.dim == 3
+                and dtype == torch.float32
+                and m_low_str in ('cc2', 'lncc2', 'cc_squared', 'lncc', 'cc', 'ncc')
+                and int(fixed_image[0, 0].numel()) <= 16_777_216
+            ):
+                from .core.kernels import ExactLNCC1SidedGridFunction, has_gpu_kernel_backend
+
+                use_fast_lncc = has_gpu_kernel_backend(device)
+            if use_fast_lncc:
+                ws_lvl = min(int(lncc_window_size), int(min(target_shape_f)))
+                if ws_lvl % 2 == 0:
+                    ws_lvl = max(1, ws_lvl - 1)
+                lncc_key = (ws_lvl, int(fixed_image.data_ptr()), int(moving_aff.data_ptr()))
+                lncc_c = ctx.get("_lncc_gpu_cache")
+                if lncc_c is None or lncc_c[0] != lncc_key:
+                    from .core.losses.cross_correlation import _box_pool, _get_window_count_views
+
+                    with torch.no_grad():
+                        f_mc = fixed_image - _box_pool(fixed_image, ws_lvl, count_include_pad=False)
+                        f_svar = torch.clamp(_box_pool(f_mc.square(), ws_lvl, count_include_pad=False), min=1e-6)
+                        ma_mc = moving_aff - _box_pool(moving_aff, ws_lvl, count_include_pad=False)
+                        ma_svar = torch.clamp(_box_pool(ma_mc.square(), ws_lvl, count_include_pad=False), min=1e-6)
+                        _, _, pad_ratios = _get_window_count_views(target_shape_f, ws_lvl, device, torch.float32)
+                    lncc_c = (lncc_key, f_mc, f_svar, ma_mc, ma_svar, pad_ratios)
+                    ctx["_lncc_gpu_cache"] = lncc_c
+                _, f_mc, f_svar, ma_mc, ma_svar, pad_ratios = lncc_c
+                sq_flag = m_low_str in ('cc2', 'lncc2', 'cc_squared')
+                loss_fwd = ExactLNCC1SidedGridFunction.apply(
+                    moving_image, phi_norm_fwd, f_mc, f_svar, ws_lvl, pad_ratios, sq_flag, None, 'zeros'
+                )
+                loss_inv = ExactLNCC1SidedGridFunction.apply(
+                    fixed_image, phi_norm_fixed, ma_mc, ma_svar, ws_lvl, pad_ratios, sq_flag, None, 'zeros'
+                )
+            else:
+                moving_warped = grid_sample_nd(moving_image, phi_norm_fwd, mode='bilinear', padding_mode='zeros')
+                fixed_warped = grid_sample_nd(fixed_image, phi_norm_fixed, mode='bilinear', padding_mode='zeros')
+                loss_fwd = self._eval_similarity(fixed_image, moving_warped, metric_to_use, lncc_window_size=lncc_window_size)
+                loss_inv = self._eval_similarity(moving_aff, fixed_warped, metric_to_use, lncc_window_size=lncc_window_size)
 
         sim_loss = 0.5 * (loss_fwd + loss_inv)
 
         # 3. Symmetric inverse identity consistency loss in reference fixed space
         if self.symmetric and self.inverse_identity_weight > 0:
-            phi_inv_pure_norm = physical_to_normalized_fast(phys_grid_f + disp_inv, M_f_norm, b_f_norm)
-            phi_fwd_pure_norm = physical_to_normalized_fast(phys_grid_f + disp_fwd, M_f_norm, b_f_norm)
+            phi_inv_pure_norm = phi_norm_fixed
+            if phi_fwd_pure_norm is None:
+                phi_fwd_pure_norm = u_id_f + (disp_fwd.reshape(-1, self.dim) @ M_f_norm).view(disp_fwd.shape)
             # compose_grids handles the movedim internally for any spatial dimensionality
             disp_fwd_at_inv = compose_grids(disp_fwd, phi_inv_pure_norm)
             disp_inv_at_fwd = compose_grids(disp_inv, phi_fwd_pure_norm)

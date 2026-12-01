@@ -443,9 +443,6 @@ def normalized_to_physical_disp(
     disp = disp.to(device=device, dtype=dtype)
     dim = len(shape)
 
-    # Convert component channels from (x, y, z) grid order to (z, y, x) tensor order
-    disp_tensor = torch.flip(disp, dims=[-1])
-
     shape_t = torch.tensor(list(shape), device=device, dtype=dtype)
     dummy_origin = (0.0,) * dim if origin is None else origin
     spacing_rev, _, direction_rev = reverse_metadata(spacing, dummy_origin, direction)
@@ -453,6 +450,16 @@ def normalized_to_physical_disp(
     direction_t = torch.tensor(direction_rev, device=device, dtype=dtype)
 
     scale_t = (shape_t - 1.0) / 2.0 * spacing_t
+    if dim == 3 and dtype == torch.float32:
+        from .core.kernels import fused_vec3_affine_3d
+
+        m_comb = (torch.flip(direction_t.t(), dims=[0]) * torch.flip(scale_t, dims=[0]).unsqueeze(1)).contiguous()
+        fast_out = fused_vec3_affine_3d(disp, m_comb)
+        if fast_out is not None:
+            return fast_out
+
+    # Convert component channels from (x, y, z) grid order to (z, y, x) tensor order
+    disp_tensor = torch.flip(disp, dims=[-1])
     scaled = disp_tensor * scale_t
 
     orig_shape = disp_tensor.shape
@@ -518,6 +525,14 @@ def physical_to_normalized_disp(
     dir_inv_t_t = torch.tensor(dir_inv_t.copy(), device=device, dtype=dtype)
 
     scale_t = ((shape_t - 1.0).clamp(min=1.0) / 2.0) * spacing_t
+    if dim == 3 and dtype == torch.float32:
+        from .core.kernels import fused_vec3_affine_3d
+
+        m_comb = torch.flip(dir_inv_t_t / scale_t.unsqueeze(0), dims=[1]).contiguous()
+        fast_out = fused_vec3_affine_3d(disp, m_comb)
+        if fast_out is not None:
+            return fast_out
+
     orig_shape = disp.shape
     flat_scaled = disp.reshape(-1, dim) @ dir_inv_t_t
     disp_tensor = flat_scaled.reshape(orig_shape) / scale_t
@@ -1264,16 +1279,16 @@ def physical_to_normalized_fast(phys_coords, M, b):
     return flat_norm.view(phys_coords.shape)
 
 
-def physical_disp_to_normalized_fast(x_phys_base, disp, M, b):
-    """Fused ``(x_phys_base + disp) @ M + b`` avoiding intermediate ``x_phys_base + disp`` allocation
+def physical_disp_to_normalized_fast(x_phys_base, disp, M, b, subtract: bool = False):
+    """Fused ``(x_phys_base +/- disp) @ M + b`` avoiding intermediate ``x_phys_base +/- disp`` allocation
     and ``(N, 3) @ (3, 3)`` GEMM overhead on 3-D ``float32`` MPS / CUDA NVRTC tensors."""
     if disp.shape[-1] == 3 and disp.dtype == torch.float32:
         from .core.kernels import fused_vec3_affine_3d
 
-        fast_out = fused_vec3_affine_3d(disp, M, b, add_base=x_phys_base)
+        fast_out = fused_vec3_affine_3d(disp, M, b, add_base=x_phys_base, subtract_x=subtract)
         if fast_out is not None:
             return fast_out
-    return physical_to_normalized_fast(x_phys_base + disp, M, b)
+    return physical_to_normalized_fast((x_phys_base - disp) if subtract else (x_phys_base + disp), M, b)
 
 
 def physical_to_normalized_torch_cached(
@@ -2803,6 +2818,9 @@ def crop_background(
         rem_grow = grow - grow_lo
         grow_hi = np.minimum(sh_old - idx_end, rem_grow)
         idx_end = idx_end + grow_hi
+        rem_after = rem_grow - grow_hi
+        extra_lo = np.minimum(idx_start, rem_after)
+        idx_start = idx_start - extra_lo
         new_shape = idx_end - idx_start
         pad_lo = lo - idx_start
         pad_hi = idx_end - 1 - hi
@@ -2845,3 +2863,214 @@ def crop_background(
     if return_info:
         return cropped_main, info
     return cropped_main
+
+
+def plan_safe_registration_crop(
+    fixed,
+    moving=None,
+    *,
+    M_phys=None,
+    t_phys=None,
+    mask=None,
+    min_clearance_mm: float = 40.0,
+    divisor: int = 32,
+    min_savings_fraction: float = 0.20,
+    noise_percentile_fraction: float = 0.02,
+):
+    """Plan a boundary-safe, lossless integer crop window on ``fixed`` for deformable registration.
+
+    Computes the union foreground bounding box across ``fixed`` and (when ``moving`` is given)
+    strided foreground voxels of ``moving`` mapped into ``fixed`` physical/voxel space via the
+    inverse initial affine ``x_f = M_phys^{-1} (x_m - t_phys)`` (using ``syntx.landmarks.spatial``).
+
+    Enforces three strict deformation-safety invariants:
+    1. **Per-face no-squeeze rule**: Any face where the union foreground already sits closer than
+       ``min_clearance_mm`` (default ``40.0`` mm) to the volume edge is NEVER cropped (``idx_start = 0``
+       or ``idx_end = shape[d]``), preventing Dirichlet / spectral boundary conditions from restricting
+       cortical deformation on tight-FOV scans.
+    2. **FFT-smooth grid alignment**: Cropped dimensions are rounded up inside ``[0, shape]`` to
+       multiples of ``divisor`` (default ``32``, keeping ``[4, 2, 1]`` pyramid sizes on fast 2-smooth
+       radix lengths).
+    3. **Minimum savings gate**: Returns ``None`` when total voxel reduction is below
+       ``min_savings_fraction`` (default ``0.20``), making standard ``192x256x256`` brain FOVs a
+       zero-overhead no-op while accelerating wide-FOV clinical head/neck/body volumes.
+    """
+    if ants is None or not isinstance(fixed, ants.ANTsImage):
+        return None
+    dim = int(fixed.dimension)
+    if dim not in (2, 3):
+        return None
+    sh_old = np.asarray(fixed.shape[:dim], dtype=np.int64)
+    sp_f = np.asarray(fixed.spacing[:dim], dtype=np.float64)
+    if np.any(sp_f <= 0) or float(min_clearance_mm) < 0.0:
+        return None
+
+    if mask is not None:
+        m_arr = mask.numpy() if isinstance(mask, ants.ANTsImage) else np.asarray(_to_numpy(mask))
+        if m_arr.shape[:dim] != tuple(sh_old.tolist()):
+            return None
+        fg_f = m_arr > 0
+        while fg_f.ndim > dim:
+            fg_f = np.any(fg_f, axis=-1)
+    else:
+        f_arr = fixed.numpy()
+        while f_arr.ndim > dim:
+            f_arr = np.max(np.abs(f_arr), axis=-1)
+        abs_f = np.abs(f_arr)
+        nz_f = abs_f[abs_f > 0]
+        if nz_f.size == 0:
+            return None
+        step_p = max(1, nz_f.size // 262_144)
+        thr_f = float(noise_percentile_fraction) * float(np.percentile(nz_f[::step_p], 98.0))
+        fg_f = abs_f > thr_f
+
+    if not np.any(fg_f):
+        return None
+    lo = np.empty(dim, dtype=np.int64)
+    hi = np.empty(dim, dtype=np.int64)
+    for d in range(dim):
+        other = tuple(ax for ax in range(dim) if ax != d)
+        proj = np.any(fg_f, axis=other)
+        nz_idx = np.flatnonzero(proj)
+        lo[d] = int(nz_idx[0])
+        hi[d] = int(nz_idx[-1])
+
+    if moving is not None and isinstance(moving, ants.ANTsImage) and int(moving.dimension) == dim:
+        m_full = moving.numpy()
+        while m_full.ndim > dim:
+            m_full = np.max(np.abs(m_full), axis=-1)
+        stride = 2 if dim == 2 else 3
+        sl_m = tuple(slice(None, None, stride) for _ in range(dim))
+        m_sub = np.abs(m_full[sl_m])
+        nz_m = m_sub[m_sub > 0]
+        if nz_m.size > 0:
+            step_pm = max(1, nz_m.size // 131_072)
+            thr_m = float(noise_percentile_fraction) * float(np.percentile(nz_m[::step_pm], 98.0))
+            c_m = np.argwhere(m_sub > thr_m) * stride
+            if c_m.shape[0] > 0:
+                from .landmarks.spatial import physical_to_vox, vox_to_physical
+
+                pts_m_phys = vox_to_physical(moving, c_m.astype(np.float64))
+                if M_phys is not None and t_phys is not None:
+                    m_mat = np.asarray(M_phys, dtype=np.float64).reshape(dim, dim)
+                    t_vec = np.asarray(t_phys, dtype=np.float64).reshape(1, dim)
+                    try:
+                        m_inv = np.linalg.inv(m_mat)
+                        pts_f_phys = (pts_m_phys - t_vec) @ m_inv.T
+                    except np.linalg.LinAlgError:
+                        pts_f_phys = pts_m_phys
+                else:
+                    pts_f_phys = pts_m_phys
+                vox_m_in_f = physical_to_vox(fixed, pts_f_phys)
+                lo_m = np.floor(vox_m_in_f.min(axis=0)).astype(np.int64)
+                hi_m = np.ceil(vox_m_in_f.max(axis=0)).astype(np.int64)
+                lo = np.maximum(0, np.minimum(lo, lo_m))
+                hi = np.minimum(sh_old - 1, np.maximum(hi, hi_m))
+
+    pad_vox = np.ceil(float(min_clearance_mm) / np.maximum(sp_f, 1e-8) - 1e-12).astype(np.int64)
+    div_vec = _parse_axis_divisors(divisor, dim)
+
+    clr_lo_orig = lo
+    clr_hi_orig = (sh_old - 1) - hi
+    idx_start = np.where(clr_lo_orig <= pad_vox, 0, lo - pad_vox)
+    idx_end = np.where(clr_hi_orig <= pad_vox, sh_old, hi + 1 + pad_vox)
+
+    raw_dim = idx_end - idx_start
+    target_dim = np.minimum(sh_old, ((raw_dim + div_vec - 1) // div_vec) * div_vec)
+    grow = target_dim - raw_dim
+    grow_lo = np.minimum(idx_start, grow // 2)
+    idx_start = idx_start - grow_lo
+    rem_grow = grow - grow_lo
+    grow_hi = np.minimum(sh_old - idx_end, rem_grow)
+    idx_end = idx_end + grow_hi
+    rem_after = rem_grow - grow_hi
+    extra_lo = np.minimum(idx_start, rem_after)
+    idx_start = idx_start - extra_lo
+
+    new_shape = idx_end - idx_start
+    voxel_ratio = float(np.prod(new_shape)) / max(1.0, float(np.prod(sh_old)))
+    if voxel_ratio > (1.0 - float(min_savings_fraction)) or np.array_equal(new_shape, sh_old):
+        return None
+
+    dir_mat = np.asarray(fixed.direction, dtype=np.float64)[:dim, :dim]
+    new_origin = np.asarray(fixed.origin[:dim], dtype=np.float64) + dir_mat @ (sp_f * idx_start.astype(np.float64))
+    return {
+        "old_shape": tuple(int(v) for v in sh_old),
+        "new_shape": tuple(int(v) for v in new_shape),
+        "idx_start": tuple(int(v) for v in idx_start),
+        "idx_end": tuple(int(v) for v in idx_end),
+        "union_lo": tuple(int(v) for v in lo),
+        "union_hi": tuple(int(v) for v in hi),
+        "clearance_lo_mm": tuple(float((lo[d] - idx_start[d]) * sp_f[d]) for d in range(dim)),
+        "clearance_hi_mm": tuple(float((idx_end[d] - 1 - hi[d]) * sp_f[d]) for d in range(dim)),
+        "old_origin": tuple(float(v) for v in fixed.origin[:dim]),
+        "new_origin": tuple(float(v) for v in new_origin),
+        "voxel_ratio": voxel_ratio,
+    }
+
+
+def uncrop_displacement_tensor_zyx(
+    disp_crop,
+    old_shape_xyz,
+    idx_start_xyz,
+    *,
+    taper_vox: int = 0,
+):
+    """Embed a cropped tensor-layout physical displacement field ``(B, *crop_zyx, dim)`` back into
+    the full ``old_shape_xyz`` lattice with zero displacement outside the cropped box.
+
+    When ``taper_vox > 0`` (e.g. for solvers with ``stationary_boundary=False``), applies a smooth
+    half-cosine ramp strictly on faces that were actually cropped (``idx_start > 0`` or
+    ``idx_end < old_shape``) inside the outer empty-air margin so ``det(I + Du) > 0`` seamlessly
+    across the crop boundary without touching uncropped faces or foreground tissue.
+    """
+    if torch is None:
+        raise ImportError("PyTorch is required for uncrop_displacement_tensor_zyx.")
+    is_np = not isinstance(disp_crop, torch.Tensor)
+    u_t = torch.from_numpy(np.asarray(disp_crop)) if is_np else disp_crop
+    dim = len(old_shape_xyz)
+    old_zyx = tuple(int(v) for v in reversed(old_shape_xyz[:dim]))
+    st_zyx = tuple(int(v) for v in reversed(idx_start_xyz[:dim]))
+    crop_zyx = tuple(int(v) for v in u_t.shape[1:-1])
+    if crop_zyx == old_zyx and all(s == 0 for s in st_zyx):
+        return u_t.cpu().numpy() if is_np else u_t
+
+    u_src = u_t
+    if int(taper_vox) > 1:
+        need_clone = False
+        for ax in range(dim):
+            s0 = st_zyx[ax]
+            s1 = s0 + crop_zyx[ax]
+            if s0 > 0 or s1 < old_zyx[ax]:
+                need_clone = True
+                break
+        if need_clone:
+            u_src = u_t.clone()
+            for ax in range(dim):
+                n_c = crop_zyx[ax]
+                s0 = st_zyx[ax]
+                s1 = s0 + n_c
+                t_w = min(int(taper_vox), n_c // 4)
+                if t_w > 1 and s0 > 0:
+                    ramp = 0.5 * (
+                        1.0 - torch.cos(torch.linspace(0.0, float(np.pi), t_w, device=u_src.device, dtype=u_src.dtype))
+                    )
+                    sh_v = [1] * u_src.ndim
+                    sh_v[ax + 1] = t_w
+                    sl = [slice(None)] * u_src.ndim
+                    sl[ax + 1] = slice(0, t_w)
+                    u_src[tuple(sl)] *= ramp.view(*sh_v)
+                if t_w > 1 and s1 < old_zyx[ax]:
+                    ramp = 0.5 * (
+                        1.0 + torch.cos(torch.linspace(0.0, float(np.pi), t_w, device=u_src.device, dtype=u_src.dtype))
+                    )
+                    sh_v = [1] * u_src.ndim
+                    sh_v[ax + 1] = t_w
+                    sl = [slice(None)] * u_src.ndim
+                    sl[ax + 1] = slice(n_c - t_w, n_c)
+                    u_src[tuple(sl)] *= ramp.view(*sh_v)
+
+    out = torch.zeros((u_t.shape[0], *old_zyx, u_t.shape[-1]), device=u_t.device, dtype=u_t.dtype)
+    sl_dst = (slice(None), *[slice(st_zyx[d], st_zyx[d] + crop_zyx[d]) for d in range(dim)], slice(None))
+    out[sl_dst] = u_src
+    return out.cpu().numpy() if is_np else out

@@ -973,6 +973,8 @@ def greedy_registration(
     amp: bool = False,
     sync_free: bool = False,
     control_stride: int = 1,
+    auto_crop: bool = False,
+    auto_crop_clearance_mm: float = 40.0,
     **kwargs: Any
 ) -> Dict[str, Any]:
     """
@@ -1174,6 +1176,68 @@ def greedy_registration(
     mask_t = None
     if fixed_mask is not None:
         mask_t = torch.from_numpy(fixed_mask.numpy()).to(device=torch_device, dtype=torch.float32).permute(*rev_sp).contiguous().unsqueeze(0).unsqueeze(0)
+
+    _orig_fixed = fixed
+    _orig_moving = moving
+    _orig_fi_t = fi_t
+    _orig_mi_t = mi_t
+    _orig_fixed_target = _fixed_target
+    _greedy_crop_plan_f = None
+    _greedy_crop_plan_m = None
+    if bool(auto_crop) and sum(reg_iterations) > 0 and init_warp_t is None and not resolved_init.has_initial_warp:
+        from .spatial import _slice_pad_ants_image, plan_safe_registration_crop
+
+        _ac_mp = M_phys if resolved_init.has_linear_affine else None
+        _ac_tp = t_phys if resolved_init.has_linear_affine else None
+        _greedy_crop_plan_f = plan_safe_registration_crop(
+            fixed,
+            moving,
+            M_phys=_ac_mp,
+            t_phys=_ac_tp,
+            mask=fixed_mask,
+            min_clearance_mm=float(auto_crop_clearance_mm),
+        )
+        if _ac_mp is not None and _ac_tp is not None:
+            try:
+                _ac_mi = np.linalg.inv(np.asarray(_ac_mp, dtype=np.float64))
+                _ac_ti = -(_ac_mi @ np.asarray(_ac_tp, dtype=np.float64).reshape(-1))
+                _greedy_crop_plan_m = plan_safe_registration_crop(
+                    moving,
+                    fixed,
+                    M_phys=_ac_mi,
+                    t_phys=_ac_ti,
+                    min_clearance_mm=float(auto_crop_clearance_mm),
+                )
+            except np.linalg.LinAlgError:
+                _greedy_crop_plan_m = None
+        else:
+            _greedy_crop_plan_m = plan_safe_registration_crop(
+                moving,
+                fixed,
+                min_clearance_mm=float(auto_crop_clearance_mm),
+            )
+
+        if _greedy_crop_plan_f is not None:
+            _st_f = np.asarray(_greedy_crop_plan_f['idx_start'], dtype=np.int64)
+            _ns_f = np.asarray(_greedy_crop_plan_f['new_shape'], dtype=np.int64)
+            fixed = _slice_pad_ants_image(fixed, dim, _st_f, _ns_f, 0.0)
+            fi_norm = _slice_pad_ants_image(fi_norm, dim, _st_f, _ns_f, 0.0)
+            _sl_f_zyx = tuple(slice(int(_st_f[dim - 1 - ax]), int(_st_f[dim - 1 - ax] + _ns_f[dim - 1 - ax])) for ax in range(dim))
+            fi_t = fi_t[(slice(None), slice(None), *_sl_f_zyx)].contiguous()
+            if mask_t is not None:
+                mask_t = mask_t[(slice(None), slice(None), *_sl_f_zyx)].contiguous()
+            _fixed_target = None
+
+        if _greedy_crop_plan_m is not None:
+            _st_m = np.asarray(_greedy_crop_plan_m['idx_start'], dtype=np.int64)
+            _ns_m = np.asarray(_greedy_crop_plan_m['new_shape'], dtype=np.int64)
+            moving = _slice_pad_ants_image(moving, dim, _st_m, _ns_m, 0.0)
+            mi_norm = _slice_pad_ants_image(mi_norm, dim, _st_m, _ns_m, 0.0)
+            _sl_m_zyx = tuple(slice(int(_st_m[dim - 1 - ax]), int(_st_m[dim - 1 - ax] + _ns_m[dim - 1 - ax])) for ax in range(dim))
+            mi_t = mi_t[(slice(None), slice(None), *_sl_m_zyx)].contiguous()
+
+        if _greedy_crop_plan_f is not None or _greedy_crop_plan_m is not None:
+            theta, P_F, P_M = _build_torch_affine_matrix(fi_norm, mi_norm, M_phys, t_phys, torch_device)
 
     convergence_slope = kwargs.pop('convergence_slope', DEFAULT_SLOPE_THRESHOLD)   # None / 0 disables the early stop
     # Support aliases and kwargs
@@ -1416,6 +1480,32 @@ def greedy_registration(
         if parsed_restr is not None:
             with torch.no_grad():
                 inv_disp_t = apply_physical_restriction_zyx(inv_disp_t, parsed_restr)
+        t1_inv = time.time() - t0_inv
+
+    if _greedy_crop_plan_f is not None or _greedy_crop_plan_m is not None:
+        from .spatial import uncrop_displacement_tensor_zyx
+
+        fixed = _orig_fixed
+        moving = _orig_moving
+        fi_t = _orig_fi_t
+        mi_t = _orig_mi_t
+        _fixed_target = _orig_fixed_target
+        if _greedy_crop_plan_f is not None:
+            with torch.no_grad():
+                disp_t = uncrop_displacement_tensor_zyx(
+                    disp_t, fixed.shape, _greedy_crop_plan_f['idx_start'], taper_vox=8
+                )
+                if inv_disp_t is not None:
+                    inv_disp_t = uncrop_displacement_tensor_zyx(
+                        inv_disp_t, fixed.shape, _greedy_crop_plan_f['idx_start'], taper_vox=8
+                    )
+                if parsed_restr is not None:
+                    disp_t = apply_physical_restriction_zyx(disp_t, parsed_restr)
+                    if inv_disp_t is not None:
+                        inv_disp_t = apply_physical_restriction_zyx(inv_disp_t, parsed_restr)
+
+    if return_inverse:
+        t0_ice = time.time()
         if _do_write_tx:
             disp_img = disp_tensor_to_itk(disp_t, fixed)
             inv_disp_img = disp_tensor_to_itk(inv_disp_t, fixed)
@@ -1468,7 +1558,7 @@ def greedy_registration(
                     return_error_map=True,
                 )
             inv_err_dict = {'phi_1': _ice_calc}
-        t1_inv = time.time() - t0_inv
+        t1_inv += time.time() - t0_ice
     elif _do_write_tx:
         disp_img = disp_tensor_to_itk(disp_t, fixed)
 

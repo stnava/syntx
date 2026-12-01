@@ -1583,23 +1583,25 @@ def batch_greedy(
 
             from .core.digital_diffeomorphism import enforce_digital_diffeomorphism_nd
 
+            with torch.no_grad():
+                disp_all = normalized_to_physical_disp(
+                    warps_b,
+                    full_shape_zyx,
+                    target.spacing,
+                    target.direction,
+                    device=dev_str,
+                    dtype=torch.float32,
+                )
+                if parsed_restr is not None:
+                    disp_all = apply_physical_restriction_zyx(disp_all, parsed_restr)
+
             for bi, g_idx in enumerate(chunk_ids):
                 m_img = mov_seq[g_idx]
                 res_init = resolved_list[bi]
                 op = outprefixes[g_idx] if outprefixes is not None else None
                 do_w = bool(write_transforms or op is not None)
 
-                with torch.no_grad():
-                    disp_i = normalized_to_physical_disp(
-                        warps_b[bi : bi + 1],
-                        full_shape_zyx,
-                        target.spacing,
-                        target.direction,
-                        device=dev_str,
-                        dtype=torch.float32,
-                    )
-                    if parsed_restr is not None:
-                        disp_i = apply_physical_restriction_zyx(disp_i, parsed_restr)
+                disp_i = disp_all[bi : bi + 1].contiguous()
 
                 if digital_diffeomorphism and (sum(reg_iters_list) > 0 or res_init.has_initial_warp):
                     disp_i = enforce_digital_diffeomorphism_nd(
@@ -2156,7 +2158,11 @@ def batch_syn(
         update_inverse_field_nd,
         update_inverse_field_nd_hybrid_lm,
     )
-    from .core.kernels import exact_lncc_2sided_loss_and_grad_3d, exact_mattes_mi_2sided_loss_and_grad_3d
+    from .core.kernels import (
+        exact_lncc_2sided_loss_and_grad_3d,
+        exact_mattes_mi_2sided_loss_and_grad_3d,
+        fused_vec3_affine_3d,
+    )
     from .core.losses.cross_correlation import _get_window_count_views
     from .core.regularizers import COUPLED_CONTINUUM_REGULARIZERS, build_level_regularizer
     from .core.smoothing import (
@@ -2169,6 +2175,7 @@ def batch_syn(
         compute_autograd_physical_scale,
         get_physical_grid_torch,
         get_physical_to_normalized_affine,
+        physical_disp_to_normalized_fast,
         physical_to_normalized_fast,
         physical_to_normalized_torch_cached,
         reverse_metadata,
@@ -2360,7 +2367,13 @@ def batch_syn(
                     else:
                         if_shape_t, if_sp_t = f_shape_t, f_sp_t
 
-                    M_nf_lvl, b_nf_lvl = get_physical_to_normalized_affine(if_shape_t, if_sp_t, f_org_t, f_dir_t)
+                    M_cfl_lvl, b_cfl_lvl = get_physical_to_normalized_affine(f_shape_t, f_sp_t, f_org_t, f_dir_t)
+                    M_nf_lvl, b_nf_lvl = (
+                        get_physical_to_normalized_affine(if_shape_t, if_sp_t, f_org_t, f_dir_t)
+                        if eff_cs > 1
+                        else (M_cfl_lvl, b_cfl_lvl)
+                    )
+                    M_gl_mat = M_nf_lvl.t().contiguous()
                     sc_f_lvl = compute_autograd_physical_scale(if_shape_t, if_sp_t, device=dev_obj, dtype=torch.float32)
 
                     # Per-subject moving physical-to-normalized composed affines
@@ -2443,7 +2456,7 @@ def batch_syn(
                     def _eval_and_grad_epoch():
                         wl_ev = resize_field(warp_l2r, list(img_spatial), mode="trilinear") if eff_cs > 1 else warp_l2r
                         wr_ev = resize_field(warp_r2l, list(img_spatial), mode="trilinear") if eff_cs > 1 else warp_r2l
-                        c_norm = physical_to_normalized_fast(X_phys_img + wl_ev, M_nf_lvl, b_nf_lvl)
+                        c_norm = physical_disp_to_normalized_fast(X_phys_img, wl_ev, M_nf_lvl, b_nf_lvl)
                         x_mid_r = (X_phys_img + wr_ev).reshape(b_c, -1, 3)
                         y_norm = torch.bmm(x_mid_r, A_m_b).view(b_c, *img_spatial, 3).add_(d_m_b)
                         del wl_ev, wr_ev, x_mid_r
@@ -2477,7 +2490,11 @@ def batch_syn(
                                 return_per_batch_loss=True,
                             )
                         del c_norm, y_norm, in_b
-                        gl_img = (g_cn @ M_nf_lvl.t()).mul_(sc_f_lvl)
+                        gl_img = fused_vec3_affine_3d(g_cn, M_gl_mat)
+                        if gl_img is None:
+                            gl_img = (g_cn @ M_gl_mat).mul_(sc_f_lvl)
+                        else:
+                            gl_img.mul_(sc_f_lvl)
                         gr_img = torch.bmm(g_yn.reshape(b_c, -1, 3), B_grad_b).view(b_c, *img_spatial, 3)
                         del g_cn, g_yn
                         if eff_cs > 1:
@@ -2540,8 +2557,8 @@ def batch_syn(
                             delta_l.sub_(delta_r).mul_(0.5)
                             delta_r = -delta_l
 
-                        cn_l = physical_to_normalized_torch_cached(
-                            X_phys + warp_l2r, f_shape_t, f_sp_t, f_org_t, f_dir_t
+                        cn_l = physical_disp_to_normalized_fast(
+                            X_phys, warp_l2r, M_cfl_lvl, b_cfl_lvl
                         )
                         dl_pb = F.grid_sample(
                             delta_l.movedim(-1, 1), cn_l, padding_mode="border", align_corners=True
@@ -2550,8 +2567,8 @@ def batch_syn(
                         warp_l2r.sub_(dl_pb)
                         del dl_pb
 
-                        cn_r = physical_to_normalized_torch_cached(
-                            X_phys + warp_r2l, f_shape_t, f_sp_t, f_org_t, f_dir_t
+                        cn_r = physical_disp_to_normalized_fast(
+                            X_phys, warp_r2l, M_cfl_lvl, b_cfl_lvl
                         )
                         dr_pb = F.grid_sample(
                             delta_r.movedim(-1, 1), cn_r, padding_mode="border", align_corners=True
@@ -2673,6 +2690,7 @@ def batch_syn(
             c_sp_t = torch.tensor(c_sp_rev, device=dev_obj, dtype=torch.float32)
             c_org_t = torch.tensor(c_org_rev, device=dev_obj, dtype=torch.float32)
             c_dir_t = torch.tensor(c_dir_rev, device=dev_obj, dtype=torch.float32)
+            M_comp_full, b_comp_full = get_physical_to_normalized_affine(c_shape_t, c_sp_t, c_org_t, c_dir_t)
             b_mask_full = get_boundary_mask(full_shape_zyx, dev_obj, torch.float32) if stationary_boundary else None
 
             for bi, g_idx in enumerate(chunk_ids):
@@ -2744,12 +2762,11 @@ def batch_syn(
                         wli_i = apply_physical_restriction_zyx(wli_i, parsed_restr, inplace=True)
                         wri_i = apply_physical_restriction_zyx(wri_i, parsed_restr, inplace=True)
 
-                    cn_pair = physical_to_normalized_torch_cached(
-                        torch.cat([X_phys_full + wli_i, X_phys_full + wri_i], dim=0),
-                        c_shape_t,
-                        c_sp_t,
-                        c_org_t,
-                        c_dir_t,
+                    cn_pair = physical_disp_to_normalized_fast(
+                        X_phys_full,
+                        torch.cat([wli_i, wri_i], dim=0),
+                        M_comp_full,
+                        b_comp_full,
                     )
                     sampled_pair = F.grid_sample(
                         torch.cat([wr_i, wl_i], dim=0).movedim(-1, 1),

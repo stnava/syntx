@@ -1899,7 +1899,58 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
         _fw_cache[key] = out_c
         return out_c
 
+    _can_batch_obj = bool(
+        dim == 3
+        and mask_mode != 'union'
+        and not is_internal_fov_pair
+        and mov_trunc_img_ax is None
+        and not use_mind_guidance
+        and fg_dice_weight <= 0
+        and ct_tomo_anchors is None
+        and fixed_range is not None
+    )
+
+    def objective_batched_matrices(A_m: torch.Tensor, t_m: torch.Tensor, level: int, full: bool = False, sampling: float = None, reg_terms=None) -> torch.Tensor:
+        from .core.losses.mutual_information import batched_mattes_mi_loss_shared_fixed
+        e = pyr[level]
+        samp = sampling_percentage if sampling is None else sampling
+        phys_p, _, _, fw = _get_cached_subset_and_fw(level, full, samp)
+        m_sz = int(A_m.shape[0])
+        n_pts = int(phys_p.shape[0])
+        teff_m = t_m + C_phys.unsqueeze(0) - torch.matmul(A_m, C_phys)
+        y_phys_m = torch.matmul(phys_p.unsqueeze(0), A_m.transpose(1, 2)) + teff_m.unsqueeze(1)
+        y_m = e['warp'](y_phys_m.reshape(-1, 3)).view(m_sz, n_pts, 3)
+        w_m = F.grid_sample(
+            e['mi'], y_m.view(1, 1, m_sz, n_pts, 3), mode='bilinear', padding_mode='zeros', align_corners=True
+        ).view(m_sz, n_pts)
+        fr0 = fixed_range[0] if not isinstance(fixed_range[0], (int, float)) else fixed_range
+        losses_m = batched_mattes_mi_loss_shared_fixed(w_m, fw, num_bins=num_bins, fixed_range=fr0)
+        if reg_terms is not None:
+            losses_m = losses_m + reg_terms
+        max_abs_y_m = y_m.abs().amax(dim=-1)
+        smooth_in_m = torch.sigmoid(20.0 * (1.02 - max_abs_y_m)).mean(dim=-1)
+        ov_req = 0.84 * expected_ov if (is_internal_fov_pair or has_slab_asymmetry) else 0.65 * expected_ov
+        ov_def_m = F.relu(ov_req - smooth_in_m)
+        ov_w = 3.5 if (is_internal_fov_pair or has_slab_asymmetry) else 1.8
+        has_def_m = (ov_def_m.detach() > 0.0).to(losses_m.dtype)
+        losses_m = losses_m + ov_w * ov_def_m + (0.05 * has_def_m) * F.relu(max_abs_y_m - 1.0).mean(dim=-1)
+        return losses_m
+
     def objective(path: '_AffinePath', dof: str, level: int, full: bool = False, sampling: float = None):
+        if _can_batch_obj:
+            reg_t = (
+                path.regularization_loss(dof, lambda_shear=eff_lambda_shear, lambda_scale=eff_lambda_scale).unsqueeze(0)
+                if (eff_lambda_shear > 0 or eff_lambda_scale > 0)
+                else None
+            )
+            return objective_batched_matrices(
+                path.matrix(dof).unsqueeze(0),
+                path.t.unsqueeze(0),
+                level,
+                full=full,
+                sampling=sampling,
+                reg_terms=reg_t,
+            )[0]
         e = pyr[level]
         samp = sampling_percentage if sampling is None else sampling
         A = path.matrix(dof)
@@ -1980,43 +2031,6 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
         has_def = (ov_deficit.detach() > 0.0).to(loss.dtype)
         loss = loss + ov_w * ov_deficit + (0.05 * has_def) * F.relu(max_abs_y - 1.0).mean()
         return loss
-
-    _can_batch_obj = bool(
-        dim == 3
-        and mask_mode != 'union'
-        and not is_internal_fov_pair
-        and mov_trunc_img_ax is None
-        and not use_mind_guidance
-        and fg_dice_weight <= 0
-        and ct_tomo_anchors is None
-        and fixed_range is not None
-    )
-
-    def objective_batched_matrices(A_m: torch.Tensor, t_m: torch.Tensor, level: int, full: bool = False, sampling: float = None, reg_terms=None) -> torch.Tensor:
-        from .core.losses.mutual_information import batched_mattes_mi_loss_shared_fixed
-        e = pyr[level]
-        samp = sampling_percentage if sampling is None else sampling
-        phys_p, _, _, fw = _get_cached_subset_and_fw(level, full, samp)
-        m_sz = int(A_m.shape[0])
-        n_pts = int(phys_p.shape[0])
-        teff_m = t_m + C_phys.unsqueeze(0) - torch.matmul(A_m, C_phys)
-        y_phys_m = torch.matmul(phys_p.unsqueeze(0), A_m.transpose(1, 2)) + teff_m.unsqueeze(1)
-        y_m = e['warp'](y_phys_m.reshape(-1, 3)).view(m_sz, n_pts, 3)
-        w_m = F.grid_sample(
-            e['mi'], y_m.view(1, 1, m_sz, n_pts, 3), mode='bilinear', padding_mode='zeros', align_corners=True
-        ).view(m_sz, n_pts)
-        fr0 = fixed_range[0] if not isinstance(fixed_range[0], (int, float)) else fixed_range
-        losses_m = batched_mattes_mi_loss_shared_fixed(w_m, fw, num_bins=num_bins, fixed_range=fr0)
-        if reg_terms is not None:
-            losses_m = losses_m + reg_terms
-        max_abs_y_m = y_m.abs().amax(dim=-1)
-        smooth_in_m = torch.sigmoid(20.0 * (1.02 - max_abs_y_m)).mean(dim=-1)
-        ov_req = 0.84 * expected_ov if (is_internal_fov_pair or has_slab_asymmetry) else 0.65 * expected_ov
-        ov_def_m = F.relu(ov_req - smooth_in_m)
-        ov_w = 3.5 if (is_internal_fov_pair or has_slab_asymmetry) else 1.8
-        has_def_m = (ov_def_m.detach() > 0.0).to(losses_m.dtype)
-        losses_m = losses_m + ov_w * ov_def_m + (0.05 * has_def_m) * F.relu(max_abs_y_m - 1.0).mean(dim=-1)
-        return losses_m
 
     coarse = levels[0]
 

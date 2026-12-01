@@ -99,6 +99,71 @@ def normalize_tensor(
         raise ValueError(f"Unknown normalization method '{method}'. Options: 'minmax', 'zscore', 'robust', 'l2', 'l1', 'sigmoid'.")
 
 
+def _select_percentiles_from_positive_1d(
+    pos,
+    num_bins: int = 32,
+    p_low_candidates: tuple = (0.5, 1.0, 2.0, 3.0, 5.0),
+    p_high_candidates: tuple = (95.0, 97.0, 98.0, 99.0, 99.5),
+    saturation_weight: float = 0.5,
+):
+    import numpy as np
+
+    if len(pos) < 100:
+        return (2.0, 98.0)
+
+    if len(pos) > 100000:
+        stride = len(pos) // 100000
+        sample_vox = pos[::stride]
+    else:
+        sample_vox = pos
+
+    s_vox = np.sort(np.asarray(sample_vox, dtype=np.float64))
+    n_s = int(s_vox.size)
+    all_p = np.asarray(list(p_low_candidates) + list(p_high_candidates), dtype=np.float64)
+    idx_f = (all_p / 100.0) * float(n_s - 1)
+    idx_lo = np.floor(idx_f).astype(np.intp)
+    idx_hi = np.minimum(idx_lo + 1, n_s - 1)
+    frac = idx_f - idx_lo
+    vals_all = s_vox[idx_lo] + frac * (s_vox[idx_hi] - s_vox[idx_lo])
+    n_low = len(p_low_candidates)
+    low_vals = vals_all[:n_low]
+    high_vals = vals_all[n_low:]
+
+    inv_n = 1.0 / float(n_s)
+    k_frac = np.arange(1, int(num_bins), dtype=np.float64) / float(num_bins)
+
+    best_score = -float('inf')
+    best_pair = (2.0, 98.0)
+
+    for i, p_l in enumerate(p_low_candidates):
+        v_l = float(low_vals[i])
+        for j, p_h in enumerate(p_high_candidates):
+            v_h = float(high_vals[j])
+            if v_h <= v_l + 1e-4:
+                continue
+
+            # Exact interior cutoffs matching np.histogram(np.clip((x - v_l)/(v_h - v_l), 0, 1), bins=B, range=(0, 1))
+            edges = v_l + (v_h - v_l) * k_frac
+            cuts = np.searchsorted(s_vox, edges, side='left')
+            counts = np.empty(int(num_bins), dtype=np.float64)
+            counts[0] = float(cuts[0])
+            if num_bins > 2:
+                counts[1:-1] = cuts[1:] - cuts[:-1]
+            counts[-1] = float(n_s - cuts[-1])
+            p_dist = counts * inv_n
+
+            p_active = p_dist[p_dist > 0.0]
+            entropy = -float(np.sum(p_active * np.log2(p_active)))
+            saturation = float(p_dist[0] + p_dist[-1])
+
+            score = entropy - saturation_weight * saturation
+            if score > best_score:
+                best_score = score
+                best_pair = (float(p_l), float(p_h))
+
+    return best_pair
+
+
 def auto_select_intensity_percentiles(
     image,
     num_bins: int = 32,
@@ -136,43 +201,13 @@ def auto_select_intensity_percentiles(
     arr = image.numpy() if hasattr(image, "numpy") else np.asarray(image)
     is_hu = bool(arr.size > 0 and float(arr.min()) <= -500.0 and float(arr.max()) >= 100.0)
     pos = arr[arr > -900.0] if is_hu else arr[arr > 0]
-    if len(pos) < 100:
-        return (2.0, 98.0)
-
-    # Subsample if large for sub-millisecond evaluation
-    if len(pos) > 100000:
-        stride = len(pos) // 100000
-        sample_vox = pos[::stride]
-    else:
-        sample_vox = pos
-
-    low_vals = np.percentile(sample_vox, p_low_candidates)
-    high_vals = np.percentile(sample_vox, p_high_candidates)
-
-    best_score = -float('inf')
-    best_pair = (2.0, 98.0)
-
-    for i, p_l in enumerate(p_low_candidates):
-        v_l = float(low_vals[i])
-        for j, p_h in enumerate(p_high_candidates):
-            v_h = float(high_vals[j])
-            if v_h <= v_l + 1e-4:
-                continue
-
-            scaled = np.clip((sample_vox - v_l) / (v_h - v_l), 0.0, 1.0)
-            hist, _ = np.histogram(scaled, bins=num_bins, range=(0.0, 1.0))
-            p_dist = hist.astype(np.float64) / hist.sum()
-
-            p_active = p_dist[p_dist > 0]
-            entropy = -np.sum(p_active * np.log2(p_active))
-            saturation = p_dist[0] + p_dist[-1]
-
-            score = entropy - saturation_weight * saturation
-            if score > best_score:
-                best_score = score
-                best_pair = (float(p_l), float(p_h))
-
-    return best_pair
+    return _select_percentiles_from_positive_1d(
+        pos,
+        num_bins=num_bins,
+        p_low_candidates=p_low_candidates,
+        p_high_candidates=p_high_candidates,
+        saturation_weight=saturation_weight,
+    )
 
 
 def compute_auto_norm_scale_offset(arr, foreground_only: bool = True, eps: float = 1e-6):
@@ -182,12 +217,18 @@ def compute_auto_norm_scale_offset(arr, foreground_only: bool = True, eps: float
     arr_min = float(arr.min())
     arr_max = float(arr.max())
     is_hu = bool(arr_min <= -500.0 and arr_max >= 100.0)
-    p_min, p_max = auto_select_intensity_percentiles(arr)
-    pos = (arr[arr > -900.0] if is_hu else arr[arr > 0]) if foreground_only else arr
+    pos_fg = arr[arr > -900.0] if is_hu else arr[arr > 0]
+    p_min, p_max = _select_percentiles_from_positive_1d(pos_fg)
+    pos = pos_fg if foreground_only else arr.reshape(-1)
     if len(pos) > 0:
         pos_q = pos[:: max(1, len(pos) // 2_000_000)] if arr.size > 16_777_216 and len(pos) > 4_000_000 else pos
-        q_min = -1000.0 if (is_hu and foreground_only) else float(np.percentile(pos_q, p_min))
-        q_max = float(np.percentile(pos_q, max(p_max, 99.0) if is_hu else p_max))
+        eff_p_max = max(p_max, 99.0) if is_hu else p_max
+        if is_hu and foreground_only:
+            q_min = -1000.0
+            q_max = float(np.percentile(pos_q, eff_p_max))
+        else:
+            q_pair = np.percentile(pos_q, [p_min, eff_p_max])
+            q_min, q_max = float(q_pair[0]), float(q_pair[1])
         if is_hu and foreground_only:
             q_max = max(q_max, 300.0)
         if q_max <= q_min + 1e-4:

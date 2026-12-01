@@ -537,12 +537,22 @@ def apply_sobolev_green_operator(m, fluid_sigma=3.0, alpha=None, spacing=None):
     spatial_shape = m.shape[1:-1]
     spatial_dims = tuple(range(2, 2 + dim))
     m_cf = torch.movedim(m, -1, 1).to(torch.float32).contiguous()
-    
-    K_bc = _get_sobolev_filter_cached(spatial_shape, alpha_val, s, spacing, device, dtype)
 
     m_fft = torch.fft.rfftn(m_cf, dim=spatial_dims)
     del m_cf
-    m_fft.mul_(K_bc)
+
+    fused_ok = False
+    if dim == 3 and m_fft.shape[1] == 3:
+        sp_zyx = tuple(float(x) for x in reversed(spacing)) if spacing is not None else (1.0, 1.0, 1.0)
+        if len(sp_zyx) == 3 and all(sv >= 1e-4 for sv in sp_zyx):
+            from .kernels import fused_spectral_helmholtz_inplace_3d
+
+            fused_ok = fused_spectral_helmholtz_inplace_3d(
+                m_fft, spatial_shape, sp_zyx, mode=0, p0=alpha_val, p1=s, p2=0.0
+            )
+    if not fused_ok:
+        K_bc = _get_sobolev_filter_cached(spatial_shape, alpha_val, s, spacing, device, dtype)
+        m_fft.mul_(K_bc)
     v_cf = torch.fft.irfftn(m_fft, s=spatial_shape, dim=spatial_dims).to(dtype=dtype)
     del m_fft
 

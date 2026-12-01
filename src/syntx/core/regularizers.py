@@ -638,7 +638,14 @@ def _enter_grid_frame(
         direction, origin, vector_frame, dim, v.device, torch.float32, caller
     )
     if D_t is not None:
-        v = v.to(torch.float32) @ D_t
+        v_f32 = v if v.dtype == torch.float32 else v.to(torch.float32)
+        if dim == 3:
+            from .kernels import fused_vec3_affine_3d
+
+            fast_v = fused_vec3_affine_3d(v_f32, D_t)
+            v = fast_v if fast_v is not None else (v_f32 @ D_t)
+        else:
+            v = v_f32 @ D_t
     return v, sp, D_t, orig_dtype, unbatched
 
 
@@ -650,7 +657,14 @@ def _exit_grid_frame(
 ) -> torch.Tensor:
     """Rotate vector field back from grid-axis frame to physical LPS-reversed components."""
     if D_t is not None:
-        v_grid = v_grid.to(torch.float32) @ D_t.t()
+        vg_f32 = v_grid if v_grid.dtype == torch.float32 else v_grid.to(torch.float32)
+        if vg_f32.shape[-1] == 3:
+            from .kernels import fused_vec3_affine_3d
+
+            fast_vg = fused_vec3_affine_3d(vg_f32, D_t.t())
+            v_grid = fast_vg if fast_vg is not None else (vg_f32 @ D_t.t())
+        else:
+            v_grid = vg_f32 @ D_t.t()
     v_out = v_grid.to(dtype=orig_dtype)
     return v_out[0] if unbatched else v_out
 
@@ -697,17 +711,27 @@ def project_solenoidal(
     v_fft = torch.fft.rfftn(v_cf, dim=spatial_dims)
     del v_cf
 
-    k_mesh, _, _, _, inv_ksq_diff = _get_inv_ksq_cached(spatial_shape, sp, device)
+    fused_ok = False
+    if dim == 3:
+        from .kernels import fused_spectral_helmholtz_inplace_3d
 
-    # Compute longitudinal component: (k . v_hat) / |k|^2 and subtract in-place
-    k_dot_v = v_fft[:, 0, ...] * k_mesh[0]
-    for d in range(1, dim):
-        k_dot_v = k_dot_v + v_fft[:, d, ...] * k_mesh[d]
-    k_dot_v.mul_(inv_ksq_diff)
+        min_sp = min(sp)
+        sp_zyx_rel = tuple(reversed([s_i / min_sp for s_i in sp]))
+        fused_ok = fused_spectral_helmholtz_inplace_3d(
+            v_fft, spatial_shape, sp_zyx_rel, mode=0, p0=0.0, p1=0.0, p2=1.0
+        )
 
-    for d in range(dim):
-        v_fft[:, d, ...].sub_(k_dot_v * k_mesh[d])
-    del k_dot_v
+    if not fused_ok:
+        k_mesh, _, _, _, inv_ksq_diff = _get_inv_ksq_cached(spatial_shape, sp, device)
+        # Compute longitudinal component: (k . v_hat) / |k|^2 and subtract in-place
+        k_dot_v = v_fft[:, 0, ...] * k_mesh[0]
+        for d in range(1, dim):
+            k_dot_v = k_dot_v + v_fft[:, d, ...] * k_mesh[d]
+        k_dot_v.mul_(inv_ksq_diff)
+
+        for d in range(dim):
+            v_fft[:, d, ...].sub_(k_dot_v * k_mesh[d])
+        del k_dot_v
 
     v_sol_cf = torch.fft.irfftn(v_fft, s=spatial_shape, dim=spatial_dims)
     del v_fft
@@ -767,18 +791,29 @@ def apply_solenoidal_sobolev_operator(
     m_fft = torch.fft.rfftn(m_cf, dim=spatial_dims)
     del m_cf
 
-    k_mesh, _, _, _, inv_ksq_diff = _get_inv_ksq_cached(spatial_shape, sp, device)
-    K_sobolev = _get_sobolev_envelope_cached(spatial_shape, sp, alpha_val, float(s), device)
+    fused_ok = False
+    if dim == 3:
+        from .kernels import fused_spectral_helmholtz_inplace_3d
 
-    # Solenoidal projection + Sobolev filter in-place on m_fft
-    k_dot_m = m_fft[:, 0, ...] * k_mesh[0]
-    for d in range(1, dim):
-        k_dot_m = k_dot_m + m_fft[:, d, ...] * k_mesh[d]
-    k_dot_m.mul_(inv_ksq_diff * K_sobolev)
+        min_sp = min(sp)
+        sp_zyx_rel = tuple(reversed([s_i / min_sp for s_i in sp]))
+        fused_ok = fused_spectral_helmholtz_inplace_3d(
+            m_fft, spatial_shape, sp_zyx_rel, mode=0, p0=alpha_val, p1=float(s), p2=1.0
+        )
 
-    for d in range(dim):
-        m_fft[:, d, ...].mul_(K_sobolev).sub_(k_dot_m * k_mesh[d])
-    del k_dot_m
+    if not fused_ok:
+        k_mesh, _, _, _, inv_ksq_diff = _get_inv_ksq_cached(spatial_shape, sp, device)
+        K_sobolev = _get_sobolev_envelope_cached(spatial_shape, sp, alpha_val, float(s), device)
+
+        # Solenoidal projection + Sobolev filter in-place on m_fft
+        k_dot_m = m_fft[:, 0, ...] * k_mesh[0]
+        for d in range(1, dim):
+            k_dot_m = k_dot_m + m_fft[:, d, ...] * k_mesh[d]
+        k_dot_m.mul_(inv_ksq_diff * K_sobolev)
+
+        for d in range(dim):
+            m_fft[:, d, ...].mul_(K_sobolev).sub_(k_dot_m * k_mesh[d])
+        del k_dot_m
 
     v_sol_cf = torch.fft.irfftn(m_fft, s=spatial_shape, dim=spatial_dims)
     del m_fft
@@ -859,32 +894,44 @@ def apply_div_curl_green_operator(
     m_fft = torch.fft.rfftn(m_cf, dim=spatial_dims)
     del m_cf
 
-    k_mesh, k_sq, k_sq_safe, _, inv_ksq_diff = _get_inv_ksq_cached(spatial_shape, sp, device)
+    s_env = float(envelope_power) if (h3_envelope and envelope_power > 0) else 0.0
+    fused_ok = False
+    if dim == 3:
+        from .kernels import fused_spectral_helmholtz_inplace_3d
 
-    # Eigenvalue filters: filt_div for longitudinal (k-parallel), filt_curl for transverse (k-perp)
-    filt_div = 1.0 / (alpha_val + beta_val * k_sq_safe)
-    filt_curl = 1.0 / (alpha_val + gamma_val * k_sq_safe)
+        min_sp = min(sp)
+        sp_zyx_rel = tuple(reversed([s_i / min_sp for s_i in sp]))
+        fused_ok = fused_spectral_helmholtz_inplace_3d(
+            m_fft, spatial_shape, sp_zyx_rel, mode=1, p0=alpha_val, p1=beta_val, p2=gamma_val, p3=s_env
+        )
 
-    # Apply multiscale Sobolev envelope if requested
-    if h3_envelope and envelope_power > 0:
-        K_sobolev = _get_sobolev_envelope_cached(spatial_shape, sp, alpha_val, float(envelope_power), device)
-        filt_div = filt_div * K_sobolev
-        filt_curl = filt_curl * K_sobolev
+    if not fused_ok:
+        k_mesh, k_sq, k_sq_safe, _, inv_ksq_diff = _get_inv_ksq_cached(spatial_shape, sp, device)
 
-    k_dot_m = m_fft[:, 0, ...] * k_mesh[0]
-    for d in range(1, dim):
-        k_dot_m = k_dot_m + m_fft[:, d, ...] * k_mesh[d]
+        # Eigenvalue filters: filt_div for longitudinal (k-parallel), filt_curl for transverse (k-perp)
+        filt_div = 1.0 / (alpha_val + beta_val * k_sq_safe)
+        filt_curl = 1.0 / (alpha_val + gamma_val * k_sq_safe)
 
-    # At DC (k=0), both filters give 1 / alpha_val
-    mask_zero = (k_sq == 0.0)
-    dc_val = 1.0 / alpha_val
-    filt_curl_safe = torch.where(mask_zero, torch.full_like(filt_curl, dc_val), filt_curl)
-    filt_div_safe = torch.where(mask_zero, torch.full_like(filt_div, dc_val), filt_div)
-    k_dot_m.mul_((filt_div_safe - filt_curl_safe) * inv_ksq_diff)
+        # Apply multiscale Sobolev envelope if requested
+        if h3_envelope and envelope_power > 0:
+            K_sobolev = _get_sobolev_envelope_cached(spatial_shape, sp, alpha_val, float(envelope_power), device)
+            filt_div = filt_div * K_sobolev
+            filt_curl = filt_curl * K_sobolev
 
-    for d in range(dim):
-        m_fft[:, d, ...].mul_(filt_curl_safe).add_(k_dot_m * k_mesh[d])
-    del k_dot_m
+        k_dot_m = m_fft[:, 0, ...] * k_mesh[0]
+        for d in range(1, dim):
+            k_dot_m = k_dot_m + m_fft[:, d, ...] * k_mesh[d]
+
+        # At DC (k=0), both filters give 1 / alpha_val
+        mask_zero = (k_sq == 0.0)
+        dc_val = 1.0 / alpha_val
+        filt_curl_safe = torch.where(mask_zero, torch.full_like(filt_curl, dc_val), filt_curl)
+        filt_div_safe = torch.where(mask_zero, torch.full_like(filt_div, dc_val), filt_div)
+        k_dot_m.mul_((filt_div_safe - filt_curl_safe) * inv_ksq_diff)
+
+        for d in range(dim):
+            m_fft[:, d, ...].mul_(filt_curl_safe).add_(k_dot_m * k_mesh[d])
+        del k_dot_m
 
     v_cf = torch.fft.irfftn(m_fft, s=spatial_shape, dim=spatial_dims)
     del m_fft
@@ -953,18 +1000,29 @@ def apply_navier_green_operator(
     m_fft = torch.fft.rfftn(m_cf, dim=spatial_dims)
     del m_cf
 
-    k_views, K_base, K_proj = _get_navier_ops_cached(spatial_shape, sp, alpha_val, float(s), kappa, device)
+    fused_ok = False
+    if dim == 3:
+        from .kernels import fused_spectral_helmholtz_inplace_3d
 
-    k_dot_m = m_fft[:, 0, ...] * k_views[0]
-    for d in range(1, dim):
-        k_dot_m = k_dot_m + m_fft[:, d, ...] * k_views[d]
-    k_dot_m.mul_(K_proj)
+        min_sp = min(sp)
+        sp_zyx_rel = tuple(reversed([s_i / min_sp for s_i in sp]))
+        fused_ok = fused_spectral_helmholtz_inplace_3d(
+            m_fft, spatial_shape, sp_zyx_rel, mode=0, p0=alpha_val, p1=float(s), p2=float(kappa)
+        )
 
-    for d in range(dim - 1):
-        m_fft[:, d, ...].mul_(K_base).sub_(k_dot_m * k_views[d])
-    k_dot_m.mul_(k_views[dim - 1])
-    m_fft[:, dim - 1, ...].mul_(K_base).sub_(k_dot_m)
-    del k_dot_m
+    if not fused_ok:
+        k_views, K_base, K_proj = _get_navier_ops_cached(spatial_shape, sp, alpha_val, float(s), kappa, device)
+
+        k_dot_m = m_fft[:, 0, ...] * k_views[0]
+        for d in range(1, dim):
+            k_dot_m = k_dot_m + m_fft[:, d, ...] * k_views[d]
+        k_dot_m.mul_(K_proj)
+
+        for d in range(dim - 1):
+            m_fft[:, d, ...].mul_(K_base).sub_(k_dot_m * k_views[d])
+        k_dot_m.mul_(k_views[dim - 1])
+        m_fft[:, dim - 1, ...].mul_(K_base).sub_(k_dot_m)
+        del k_dot_m
 
     v_cf = torch.fft.irfftn(m_fft, s=spatial_shape, dim=spatial_dims)
     del m_fft

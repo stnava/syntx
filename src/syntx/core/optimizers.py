@@ -186,6 +186,8 @@ class RegAdam(torch.optim.Optimizer):
             extra_reg_kwargs = group.get('extra_reg_kwargs') or {}
             max_step_norm = group.get('max_step_norm', 0.50)
 
+            active_ps = []
+            raw_steps = []
             for p in group['params']:
                 if p.grad is None:
                     continue
@@ -212,72 +214,63 @@ class RegAdam(torch.optim.Optimizer):
                 denom = exp_avg_sq.sqrt() / math.sqrt(bias_corr2)
                 floor = max(eps, eps_rel * float(denom.max())) if eps_rel > 0 else eps
                 denom = denom.add_(floor)
-                raw_step = (exp_avg / bias_corr1) / denom
+                active_ps.append(p)
+                raw_steps.append((exp_avg / bias_corr1) / denom)
 
-                # Apply elected regularization directly to the Adam step direction
+            if not active_ps:
+                continue
+
+            reg_builder_cached = None
+
+            def _smooth_raw(raw_step: torch.Tensor) -> torch.Tensor:
+                nonlocal reg_builder_cached
                 if reg_fn is not None:
-                    smooth_step = reg_fn(raw_step)
-                elif reg_mode in ('compact_gaussian', 'compact', 'fast_gaussian', 'erf'):
+                    return reg_fn(raw_step)
+                if reg_mode in ('compact_gaussian', 'compact', 'fast_gaussian', 'erf'):
                     from .smoothing import fast_separable_gaussian_filter
                     if raw_step.ndim in (5, 6) and raw_step.shape[1] == 1:
-                        s = raw_step.squeeze(1)
-                        smooth_s = fast_separable_gaussian_filter(s, sigma=gauss_sig)
-                        smooth_step = smooth_s.unsqueeze(1)
-                    elif raw_step.ndim in (4, 5):
-                        smooth_step = fast_separable_gaussian_filter(raw_step, sigma=gauss_sig)
-                    else:
-                        smooth_step = raw_step
-                elif reg_mode in ('gaussian', 'gauss', 'bspline') and gauss_sig is not None and gauss_sig > 0:
+                        return fast_separable_gaussian_filter(raw_step.squeeze(1), sigma=gauss_sig).unsqueeze(1)
+                    if raw_step.ndim in (4, 5):
+                        return fast_separable_gaussian_filter(raw_step, sigma=gauss_sig)
+                    return raw_step
+                if reg_mode in ('gaussian', 'gauss', 'bspline') and gauss_sig is not None and gauss_sig > 0:
                     from .smoothing import separable_gaussian_filter
                     if raw_step.ndim in (5, 6) and raw_step.shape[1] == 1:
-                        s = raw_step.squeeze(1)
-                        smooth_s = separable_gaussian_filter(s, sigma=gauss_sig)
-                        smooth_step = smooth_s.unsqueeze(1)
-                    elif raw_step.ndim in (4, 5):
-                        smooth_step = separable_gaussian_filter(raw_step, sigma=gauss_sig)
-                    else:
-                        smooth_step = raw_step
-                elif reg_mode == 'sobolev':
+                        return separable_gaussian_filter(raw_step.squeeze(1), sigma=gauss_sig).unsqueeze(1)
+                    if raw_step.ndim in (4, 5):
+                        return separable_gaussian_filter(raw_step, sigma=gauss_sig)
+                    return raw_step
+                if reg_mode == 'sobolev':
                     alpha_sob = 0.035 if alpha is None else float(alpha)
                     if alpha_sob > 0:
                         from .smoothing import apply_sobolev_green_operator
                         if raw_step.ndim in (5, 6) and raw_step.shape[1] == 1:
-                            s = raw_step.squeeze(1)
-                            smooth_s = apply_sobolev_green_operator(
-                                s, fluid_sigma=alpha_sob, alpha=alpha_sob, spacing=spacing
-                            )
-                            smooth_step = smooth_s.unsqueeze(1)
-                        elif raw_step.ndim in (4, 5):
-                            smooth_step = apply_sobolev_green_operator(
+                            return apply_sobolev_green_operator(
+                                raw_step.squeeze(1), fluid_sigma=alpha_sob, alpha=alpha_sob, spacing=spacing
+                            ).unsqueeze(1)
+                        if raw_step.ndim in (4, 5):
+                            return apply_sobolev_green_operator(
                                 raw_step, fluid_sigma=alpha_sob, alpha=alpha_sob, spacing=spacing
                             )
-                        else:
-                            smooth_step = raw_step
-                    else:
-                        smooth_step = raw_step
-                elif reg_mode in ('dsti', 'dsti1', 'dst_i', 'dst1', 'dirichlet'):
+                    return raw_step
+                if reg_mode in ('dsti', 'dsti1', 'dst_i', 'dst1', 'dirichlet'):
                     d_alpha = 0.035 if dsti_alpha is None else float(dsti_alpha)
                     if d_alpha > 0:
-                        # 'dsti' and 'dsti1' are the same operator (apply_dsti1_green_operator is an alias)
                         from .smoothing import apply_dsti_green_operator
                         if raw_step.ndim in (5, 6) and raw_step.shape[1] == 1:
-                            s = raw_step.squeeze(1)
-                            smooth_step = apply_dsti_green_operator(
-                                s, fluid_sigma=d_alpha, alpha=d_alpha, spacing=spacing
+                            return apply_dsti_green_operator(
+                                raw_step.squeeze(1), fluid_sigma=d_alpha, alpha=d_alpha, spacing=spacing
                             ).unsqueeze(1)
-                        elif raw_step.ndim in (4, 5):
-                            smooth_step = apply_dsti_green_operator(
+                        if raw_step.ndim in (4, 5):
+                            return apply_dsti_green_operator(
                                 raw_step, fluid_sigma=d_alpha, alpha=d_alpha, spacing=spacing
                             )
-                        else:
-                            smooth_step = raw_step
-                    else:
-                        smooth_step = raw_step
-                elif reg_mode not in ('none', 'identity'):
+                    return raw_step
+                if reg_mode not in ('none', 'identity'):
                     if alpha is not None and float(alpha) <= 0.0:
-                        smooth_step = raw_step
-                    else:
-                        reg_builder = get_regularizer(
+                        return raw_step
+                    if reg_builder_cached is None:
+                        reg_builder_cached = get_regularizer(
                             reg_mode,
                             alpha=alpha,
                             sobolev_alpha=alpha,
@@ -287,20 +280,44 @@ class RegAdam(torch.optim.Optimizer):
                             direction=direction,
                             **extra_reg_kwargs,
                         )
-                        smooth_step = reg_builder(raw_step)
-                else:
-                    smooth_step = raw_step
+                    return reg_builder_cached(raw_step)
+                return raw_step
 
+            r0 = raw_steps[0]
+            can_batch_reg = (
+                len(raw_steps) >= 2
+                and r0.ndim in (4, 5)
+                and r0.shape[0] == 1
+                and reg_mode not in ('bspline', 'bsplinesyn')
+                and all(r.shape == r0.shape and r.device == r0.device and r.dtype == r0.dtype for r in raw_steps[1:])
+            )
+            if can_batch_reg:
+                sm_cat = _smooth_raw(torch.cat(raw_steps, dim=0))
+                smooth_steps = [sm_cat[i : i + 1] for i in range(len(raw_steps))]
+            else:
+                smooth_steps = [_smooth_raw(r) for r in raw_steps]
+            del raw_steps
+
+            sp_zyx_t = None
+            if max_step_norm is not None and max_step_norm > 0 and spacing is not None:
+                sp = _require_spacing(spacing, smooth_steps[0].shape[-1], "RegAdam")
+                sp_key = (tuple(sp), str(smooth_steps[0].device), smooth_steps[0].dtype)
+                sp_cache = group.get('_sp_zyx_cache')
+                if sp_cache is None or sp_cache[0] != sp_key:
+                    sp_zyx_t = torch.tensor(
+                        tuple(reversed(sp)),
+                        device=smooth_steps[0].device,
+                        dtype=smooth_steps[0].dtype,
+                    )
+                    group['_sp_zyx_cache'] = (sp_key, sp_zyx_t)
+                else:
+                    sp_zyx_t = sp_cache[1]
+
+            for p, smooth_step in zip(active_ps, smooth_steps):
                 # Enforce anisotropic per-axis CFL step bound on device (no host sync)
                 if max_step_norm is not None and max_step_norm > 0:
-                    if spacing is not None:
+                    if sp_zyx_t is not None:
                         from .inverse import _scaled_sq_sum
-                        sp = _require_spacing(spacing, smooth_step.shape[-1], "RegAdam")
-                        sp_zyx_t = torch.tensor(
-                            tuple(reversed(sp)),
-                            device=smooth_step.device,
-                            dtype=smooth_step.dtype,
-                        )
                         effective_step = _scaled_sq_sum(smooth_step, sp_zyx_t, divide=True).amax().sqrt() * lr
                     else:
                         effective_step = torch.sqrt(torch.sum(smooth_step ** 2, dim=-1)).amax() * lr

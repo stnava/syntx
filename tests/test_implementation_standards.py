@@ -34,13 +34,13 @@ ALLOWED_REGISTRATION_EXCEPTIONS: dict[str, str] = {
     "motion.py:1312": (
         "Legacy mode='ants' C++ motion correction baseline comparator inside syntx.motion"
     ),
-    "robust_affine.py:3533": (
+    "robust_affine.py:3547": (
         "mode='ants_fast' explicit C++ affine backend inside syntx (the registration engine itself)"
     ),
-    "robust_affine.py:3542": (
+    "robust_affine.py:3556": (
         "mode='ants_fast' explicit C++ affine backend inside syntx (the registration engine itself)"
     ),
-    "template.py:661": (
+    "template.py:663": (
         "Template builder C++ fallback backend when explicitly requested via backend='ants'"
     ),
     "viz/reports.py:2732": (

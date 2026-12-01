@@ -738,19 +738,21 @@ class TVFModel(nn.Module):
 
     def _upsample_velocity_keyframes(self, velocity, target_shape):
         """
-        Pre-upsample ALL velocity keyframes to target_shape.
+        Pre-upsample ALL velocity keyframes to target_shape in a single batched pass.
         Returns list of channels-first tensors, one per keyframe.
         """
-        if self.dim == 2:
-            velocity_cf = velocity.permute(0, 1, 4, 2, 3)
+        vel_cf_all = torch.movedim(velocity.squeeze(1), -1, 1)  # (T, dim, *velocity_shape)
+        if tuple(vel_cf_all.shape[2:]) != tuple(target_shape):
+            mode = 'trilinear' if self.dim == 3 else 'bilinear'
+            vel_cf_all = F.interpolate(
+                vel_cf_all.contiguous(),
+                size=target_shape,
+                mode=mode,
+                align_corners=True,
+            )
         else:
-            velocity_cf = velocity.permute(0, 1, 5, 2, 3, 4)
-        
-        velocity_fine_cf = []
-        for t_idx in range(self.n_time_steps):
-            v_fine = self.upsample_velocity(velocity_cf[t_idx], target_shape)
-            velocity_fine_cf.append(v_fine)
-        return velocity_fine_cf
+            vel_cf_all = vel_cf_all.contiguous()
+        return [vel_cf_all[t_idx : t_idx + 1] for t_idx in range(self.n_time_steps)]
 
     def _euler_step_checkpointed(self, phi_t, t_current, dt, velocity_fine_cf,
                                   M_norm, b_norm):
@@ -814,11 +816,11 @@ class TVFModel(nn.Module):
                     self._sp_t_cache.clear()
                 self._sp_t_cache[sp_key] = sp_t
             v_det = velocity.detach()
-            max_sq = None
-            for t_idx in range(v_det.shape[0]):
-                sq_t = _scaled_sq_sum(v_det[t_idx], sp_t, divide=True).amax()
-                max_sq = sq_t if max_sq is None else torch.maximum(max_sq, sq_t)
-            v_max_voxel = float(torch.sqrt(max_sq).item()) if max_sq is not None else 0.0
+            v_max_voxel = (
+                float(_scaled_sq_sum(v_det.squeeze(1), sp_t, divide=True).amax().sqrt().item())
+                if v_det.numel() > 0
+                else 0.0
+            )
 
         if len(self._v_max_cache) > 32:
             self._v_max_cache.clear()
@@ -1051,6 +1053,8 @@ class TVFModel(nn.Module):
         )
         mt_packed = torch.cat([M_phys_cpu, t_phys_cpu.unsqueeze(0)], dim=0).to(device=device, dtype=dtype)
         M_phys_zyx, t_phys_zyx = mt_packed[:-1], mt_packed[-1]
+        M_mov_comp = (M_phys_zyx.t() @ norm_m[0]).contiguous()
+        b_mov_comp = (t_phys_zyx @ norm_m[0] + norm_m[1]).contiguous()
 
         phi_f_id_norm = physical_to_normalized_fast(phys_grid, *norm_f)
         fixed_id_w = grid_sample_nd(fixed_image, phi_f_id_norm, mode='bilinear', padding_mode='zeros')
@@ -1061,10 +1065,10 @@ class TVFModel(nn.Module):
             ig_dev = ig_attr.to(device=device, dtype=dtype)
             ig_lvl = ig_dev if tuple(ig_dev.shape[1:-1]) == target_shape else resize_field(ig_dev, list(target_shape))
             prealigned_moving = grid_sample_nd(moving_image, ig_lvl, mode='bilinear', padding_mode='zeros')
+            u_id_mov = None
         else:
-            phys_m_pre = phys_grid @ M_phys_zyx.t() + t_phys_zyx
-            phi_m_pre_norm = physical_to_normalized_fast(phys_m_pre, *norm_m)
-            prealigned_moving = grid_sample_nd(moving_image, phi_m_pre_norm, mode='bilinear', padding_mode='zeros')
+            u_id_mov = physical_to_normalized_fast(phys_grid, M_mov_comp, b_mov_comp)
+            prealigned_moving = grid_sample_nd(moving_image, u_id_mov, mode='bilinear', padding_mode='zeros')
 
         spacing_tensor = torch.tensor(curr_spacing, device=device, dtype=dtype).view(*([1] * (self.dim + 1) + [self.dim]))
 
@@ -1076,6 +1080,10 @@ class TVFModel(nn.Module):
             'norm_m': norm_m,
             'M_phys_zyx': M_phys_zyx,
             't_phys_zyx': t_phys_zyx,
+            'M_mov_comp': M_mov_comp,
+            'b_mov_comp': b_mov_comp,
+            'u_id_f': phi_f_id_norm,
+            'u_id_mov': u_id_mov,
             'fixed_id_w': fixed_id_w,
             'prealigned_moving': prealigned_moving,
             'spacing_tensor': spacing_tensor,
@@ -1235,6 +1243,54 @@ class TVFModel(nn.Module):
             offsets = []
             boot_weight = 0.0
 
+        sim_m_low = str(getattr(self, 'similarity_metric', 'cc2')).strip().lower()
+        use_fast_tvf_lncc = False
+        lncc_tvf_cache = None
+        if (
+            _level_ctx is not None
+            and affine_params is None
+            and self.dim == 3
+            and dtype == torch.float32
+            and not getattr(self, 'use_analytical_gradients', False)
+            and sim_m_low in ('cc2', 'lncc2', 'cc_squared', 'lncc', 'cc', 'ncc')
+            and int(fixed_image[0, 0].numel()) <= 16_777_216
+        ):
+            from .core.kernels import (
+                ExactLNCC1SidedGridFunction,
+                ExactLNCC2SidedGridFunction,
+                has_gpu_kernel_backend,
+            )
+
+            if has_gpu_kernel_backend(device):
+                ws_tvf = min(int(lncc_window_size), int(min(target_shape)))
+                if ws_tvf % 2 == 0:
+                    ws_tvf = max(1, ws_tvf - 1)
+                f_ref_img = fixed_id_w if fixed_id_w is not None else fixed_image
+                m_ref_img = prealigned_moving
+                lkey = (
+                    ws_tvf,
+                    int(f_ref_img.data_ptr()),
+                    0 if m_ref_img is None else int(m_ref_img.data_ptr()),
+                )
+                lncc_tvf_cache = _level_ctx.get('_lncc_gpu_cache')
+                if lncc_tvf_cache is None or lncc_tvf_cache[0] != lkey:
+                    from .core.losses.cross_correlation import _box_pool, _get_window_count_views
+
+                    with torch.no_grad():
+                        f_mc = f_ref_img - _box_pool(f_ref_img, ws_tvf, count_include_pad=False)
+                        f_svar = torch.clamp(_box_pool(f_mc.square(), ws_tvf, count_include_pad=False), min=1e-6)
+                        if m_ref_img is not None:
+                            mp_mc = m_ref_img - _box_pool(m_ref_img, ws_tvf, count_include_pad=False)
+                            mp_svar = torch.clamp(_box_pool(mp_mc.square(), ws_tvf, count_include_pad=False), min=1e-6)
+                        else:
+                            mp_mc = None
+                            mp_svar = None
+                        _, _, pad_ratios_tvf = _get_window_count_views(target_shape, ws_tvf, device, torch.float32)
+                    lncc_tvf_cache = (lkey, ws_tvf, f_mc, f_svar, mp_mc, mp_svar, pad_ratios_tvf)
+                    _level_ctx['_lncc_gpu_cache'] = lncc_tvf_cache
+                use_fast_tvf_lncc = True
+        sq_tvf = sim_m_low in ('cc2', 'lncc2', 'cc_squared')
+
         losses_k = []
         phi_0_to_1 = None
         phi_1_to_0 = None
@@ -1270,6 +1326,33 @@ class TVFModel(nn.Module):
                 )
 
             def _sample_sim_loss(phys_f, phys_m, use_cached_f=False, use_cached_m=False):
+                if use_fast_tvf_lncc and lncc_tvf_cache is not None:
+                    _, ws_c, f_mc_c, f_svar_c, mp_mc_c, mp_svar_c, pad_r_c = lncc_tvf_cache
+                    if use_cached_f and not use_cached_m:
+                        if ig_lvl is not None:
+                            phi_m_fn = physical_to_normalized_fast(phys_m, M_f_norm, b_f_norm)
+                            phi_m_n = compose_grids(ig_lvl, phi_m_fn)
+                        else:
+                            phi_m_n = physical_to_normalized_fast(phys_m, M_m_norm, b_m_norm)
+                        return ExactLNCC1SidedGridFunction.apply(
+                            moving_image, phi_m_n, f_mc_c, f_svar_c, ws_c, pad_r_c, sq_tvf, None, 'zeros'
+                        )
+                    if use_cached_m and mp_mc_c is not None and not use_cached_f:
+                        phi_f_n = physical_to_normalized_fast(phys_f, M_f_norm, b_f_norm)
+                        return ExactLNCC1SidedGridFunction.apply(
+                            fixed_image, phi_f_n, mp_mc_c, mp_svar_c, ws_c, pad_r_c, sq_tvf, None, 'zeros'
+                        )
+                    if not use_cached_f and not use_cached_m:
+                        phi_f_n = physical_to_normalized_fast(phys_f, M_f_norm, b_f_norm)
+                        if ig_lvl is not None:
+                            phi_m_fn = physical_to_normalized_fast(phys_m, M_f_norm, b_f_norm)
+                            phi_m_n = compose_grids(ig_lvl, phi_m_fn)
+                        else:
+                            phi_m_n = physical_to_normalized_fast(phys_m, M_m_norm, b_m_norm)
+                        return ExactLNCC2SidedGridFunction.apply(
+                            fixed_image, phi_f_n, moving_image, phi_m_n, ws_c, pad_r_c, sq_tvf, None, 'zeros'
+                        )
+
                 if use_cached_f and fixed_id_w is not None:
                     fixed_w = fixed_id_w
                 else:

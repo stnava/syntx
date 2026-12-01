@@ -103,8 +103,10 @@ from . import spatial
 from .spatial import (
     crop_background,
     deformation_gradient,
+    plan_safe_registration_crop,
     polar_rotation_field,
     polar_rotation_field_torch,
+    uncrop_displacement_tensor_zyx,
 )
 from . import phase_encode
 from .phase_encode import (
@@ -390,7 +392,7 @@ from .liouville import liouville_determinant, determinant_summary
 syngs = syngs_registration
 affine_benchmark = evaluate_affine_benchmark
 
-__version__ = "6.54.0"
+__version__ = "6.55.0"
 
 
 
@@ -632,8 +634,10 @@ __all__ = [
     "smooth_all_frames",
     "crop_background",
     "deformation_gradient",
+    "plan_safe_registration_crop",
     "polar_rotation_field",
     "polar_rotation_field_torch",
+    "uncrop_displacement_tensor_zyx",
     "RegistrationQCReport",
     "evaluate_registration_qc",
     "get_regularizer",

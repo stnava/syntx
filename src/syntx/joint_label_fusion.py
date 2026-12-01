@@ -51,6 +51,27 @@ _GATHER_ELEMS = 1 << 24  # max (voxels x K x patch) elements gathered at once
 _TIE_TOL = 1e-6          # class probabilities within this of the maximum tie; the smallest label wins
 
 
+_SAFE_I32_DTYPES = frozenset({np.dtype(np.uint8), np.dtype(np.int8), np.dtype(np.uint16), np.dtype(np.int16)})
+
+
+def _ants_view(img: ants.ANTsImage) -> np.ndarray:
+    """Zero-copy NumPy view of an ``ants.ANTsImage`` buffer when available, else ``img.numpy()``."""
+    view_fn = getattr(img, "view", None)
+    if callable(view_fn):
+        arr = view_fn()
+        if isinstance(arr, np.ndarray) and arr.shape == tuple(img.shape):
+            return arr
+    return img.numpy()
+
+
+def _fits_i32(arr: np.ndarray) -> bool:
+    if arr.size == 0 or arr.dtype in _SAFE_I32_DTYPES:
+        return True
+    if np.issubdtype(arr.dtype, np.unsignedinteger):
+        return int(arr.max()) <= 2_147_483_000
+    return float(arr.min()) >= -2_147_483_648.0 and float(arr.max()) <= 2_147_483_000.0
+
+
 def _sync(dev: torch.device) -> None:
     """Block until queued device work finishes so stage timings are real."""
     if dev.type == "mps":
@@ -62,11 +83,15 @@ def _sync(dev: torch.device) -> None:
 def _box_sum(x: torch.Tensor, rad: int) -> torch.Tensor:
     """Sum of ``x`` over the ``(2*rad+1)**ndim`` box around each voxel, zero-padded (``x``: B,C,*spatial).
 
-    ``avg_pool`` with ``count_include_pad=True`` times the box volume equals the zero-padded sum
-    filter exactly (max relative difference vs a conv1d separable filter ~4e-7 in float32) and is
-    ~85x faster on CPU for a 256x256 image.
+    Uses the 3-D separable GPU shader (`fused_box_mean_3d`) on MPS / CUDA NVRTC (`~3x` faster than
+    non-separable `F.avg_pool3d`), and ``avg_pool`` on CPU / 2-D.
     """
     k = 2 * rad + 1
+    if x.dim() == 5 and x.dtype == torch.float32 and k <= 31:
+        from .core.kernels import fused_box_mean_3d, has_gpu_kernel_backend
+
+        if has_gpu_kernel_backend(x.device):
+            return fused_box_mean_3d(x, k, count_include_pad=True) * float(k ** 3)
     pool = F.avg_pool3d if x.dim() == 5 else F.avg_pool2d
     return pool(x, k, stride=1, padding=rad, count_include_pad=True) * float(k ** (x.dim() - 2))
 
@@ -195,7 +220,10 @@ def _solve_weights(M_reg: torch.Tensor, solver: str, stats: dict) -> torch.Tenso
         Mc = M_reg[s:s + _SOLVE_CHUNK]
         ones = torch.ones((Mc.shape[0], K, 1), dtype=Mc.dtype, device=Mc.device)
         if solver == "lu":
-            out[s:s + Mc.shape[0]] = torch.linalg.solve(Mc, ones).squeeze(-1)
+            if Mc.device.type == "mps" and Mc.shape[0] > 4096:
+                out[s:s + Mc.shape[0]] = torch.linalg.solve(Mc.cpu(), ones.cpu()).squeeze(-1).to(Mc.device)
+            else:
+                out[s:s + Mc.shape[0]] = torch.linalg.solve(Mc, ones).squeeze(-1)
             continue
         if K <= _UNROLLED_MAX_K:
             w, ok = _spd_solve_ones_unrolled(Mc)
@@ -208,7 +236,12 @@ def _solve_weights(M_reg: torch.Tensor, solver: str, stats: dict) -> torch.Tenso
         if n_bad:
             warnings.warn(f"joint_label_fusion: Cholesky failed on {n_bad} voxels; re-solved with LU", RuntimeWarning)
             stats["cholesky_failed"] += n_bad
-            w[bad] = torch.linalg.solve(Mc[bad], ones[bad]).squeeze(-1)
+            Mc_bad = Mc[bad]
+            ones_bad = ones[bad]
+            if Mc_bad.device.type == "mps" and n_bad > 4096:
+                w[bad] = torch.linalg.solve(Mc_bad.cpu(), ones_bad.cpu()).squeeze(-1).to(Mc.device)
+            else:
+                w[bad] = torch.linalg.solve(Mc_bad, ones_bad).squeeze(-1)
         out[s:s + Mc.shape[0]] = w
     return out
 
@@ -336,31 +369,72 @@ def _gather_weights(target_ext, atlases_ext, off_ids, offsets, didx, sub_shape, 
     return out
 
 
-def _remap_labels_compact(labels_seq: Sequence[torch.Tensor], dev: torch.device) -> tuple[torch.Tensor, list[torch.Tensor]]:
+def _remap_labels_compact(
+    labels_seq: Sequence[torch.Tensor] | torch.Tensor,
+    dev: torch.device,
+) -> tuple[torch.Tensor, list[torch.Tensor] | torch.Tensor]:
     """Map arbitrary non-negative integer labels to compact ``0..C-1`` indices (with ``0`` always at index ``0``).
 
     Eliminates ``O(M * max_label)`` VRAM blow-up on sparse label tables such as FreeSurfer/DKT
     (``1002..2035`` -> ``63`` classes instead of ``2036``, reducing ``P`` from ~9.8 GiB to ~300 MiB).
+    Uses an ``O(N)`` boolean bitmask table for standard label IDs ``0..65535`` to avoid multi-hundred-ms
+    ``torch.unique(..., sorted=True)`` host/sort stalls on GPU.
     """
-    u_labels = torch.unique(torch.cat([l.reshape(-1) for l in labels_seq]), sorted=True)
-    if u_labels.numel() > 0 and int(u_labels[0].item()) < 0:
-        raise ValueError(f"atlas_labels must be non-negative integers, got min={int(u_labels[0].item())}")
-    if u_labels.numel() == 0 or int(u_labels[0].item()) != 0:
-        u_labels = torch.cat([torch.zeros(1, dtype=torch.long, device=dev), u_labels])
-    max_lbl = int(u_labels[-1].item())
+    is_stacked = isinstance(labels_seq, torch.Tensor)
+    all_flat = labels_seq.reshape(-1) if is_stacked else torch.cat([l.reshape(-1) for l in labels_seq])
+    if all_flat.numel() == 0:
+        u_zero = torch.zeros(1, dtype=torch.long, device=dev)
+        return u_zero, (labels_seq.to(torch.long) if is_stacked else [l.to(torch.long) for l in labels_seq])
+
+    min_v = int(all_flat.amin().item())
+    if min_v < 0:
+        raise ValueError(f"atlas_labels must be non-negative integers, got min={min_v}")
+    max_lbl = int(all_flat.amax().item())
+    if max_lbl <= 65_535:
+        present = torch.zeros(max_lbl + 1, dtype=torch.bool, device=dev)
+        present[all_flat.long()] = True
+        present[0] = True
+        u_labels = present.nonzero(as_tuple=False).squeeze(1)
+    else:
+        u_labels = torch.unique(all_flat.to(torch.long), sorted=True)
+        if int(u_labels[0].item()) != 0:
+            u_labels = torch.cat([torch.zeros(1, dtype=torch.long, device=dev), u_labels])
+    del all_flat
+
     num_compact = int(u_labels.numel())
     if max_lbl == num_compact - 1:
-        return u_labels, list(labels_seq)
+        return u_labels, (labels_seq if is_stacked else list(labels_seq))
     if max_lbl <= 1_000_000:
-        lut = torch.zeros(max_lbl + 1, dtype=torch.long, device=dev)
-        lut[u_labels] = torch.arange(num_compact, dtype=torch.long, device=dev)
-        return u_labels, [lut[l] for l in labels_seq]
-    return u_labels, [torch.searchsorted(u_labels, l) for l in labels_seq]
+        idx_dt = torch.int32 if (is_stacked and labels_seq.dtype == torch.int32) else torch.long
+        lut = torch.zeros(max_lbl + 1, dtype=idx_dt, device=dev)
+        lut[u_labels] = torch.arange(num_compact, dtype=idx_dt, device=dev)
+        if is_stacked:
+            return u_labels, lut[labels_seq.long()]
+        return u_labels, [lut[l.long() if l.dtype != torch.long else l] for l in labels_seq]
+    if is_stacked:
+        return u_labels, torch.searchsorted(u_labels, labels_seq.to(torch.long))
+    return u_labels, [torch.searchsorted(u_labels, l.to(torch.long) if l.dtype != torch.long else l) for l in labels_seq]
+
+
+def _tri_to_symmetric_g(g_tri: torch.Tensor, k_atl: int, idx_sub: torch.Tensor | None = None) -> torch.Tensor:
+    """Expand ``(n_pairs, MX)`` upper-triangular rows into symmetric ``(M_sub, K, K)``."""
+    sub_tri = g_tri[:, idx_sub] if idx_sub is not None else g_tri
+    mx_s = int(sub_tri.shape[1])
+    g_kk = torch.empty((k_atl * k_atl, mx_s), dtype=sub_tri.dtype, device=sub_tri.device)
+    p = 0
+    for i in range(k_atl):
+        for j in range(i, k_atl):
+            row = sub_tri[p]
+            g_kk[i * k_atl + j] = row
+            if i != j:
+                g_kk[j * k_atl + i] = row
+            p += 1
+    return g_kk.view(k_atl, k_atl, mx_s).permute(2, 0, 1).contiguous()
 
 
 def _compute_weights_on_solve_set(
     target_t: torch.Tensor,
-    atlases_t: list[torch.Tensor],
+    atlases_t: list[torch.Tensor] | torch.Tensor,
     target_ext: torch.Tensor | None,
     atlases_ext: list[torch.Tensor] | None,
     off_ids: list[torch.Tensor],
@@ -378,9 +452,11 @@ def _compute_weights_on_solve_set(
     patch_norm: bool,
     stats: dict[str, int],
     dev: torch.device,
+    return_km: bool = False,
 ) -> torch.Tensor:
-    """Compute ``(MX, K)`` patch or Wang JLF weights on ``xidx``."""
-    K = len(atlases_t)
+    """Compute ``(MX, K)`` (or ``(K, MX)`` when ``return_km=True``) patch or Wang JLF weights on ``xidx``."""
+    is_cat = isinstance(atlases_t, torch.Tensor)
+    K = int(atlases_t.shape[1]) if is_cat else len(atlases_t)
     dim = len(sub_shape)
     N = int(np.prod(sub_shape))
     MX = int(xidx.numel())
@@ -388,73 +464,105 @@ def _compute_weights_on_solve_set(
     flat = lambda x: x[0, 0].reshape(-1)  # noqa: E731
 
     if r_search > 0:
-        return _gather_weights(
+        assert isinstance(atlases_t, list)
+        w_mk = _gather_weights(
             target_ext, atlases_ext, off_ids, offsets, xidx, sub_shape, margin, rad,
             mode, beta, rho, solver, nonnegative, stats, dev, patch_norm,
         )
+        return w_mk.T.contiguous() if return_km else w_mk
     if mode == "patch":
         t_sum = _box_sum(target_t, rad)
         t2_sum = _box_sum(target_t * target_t, rad)
         t_var = torch.clamp(t2_sum - t_sum * t_sum / kernel_vol, min=1e-4)
-        A_cat = torch.cat(atlases_t, dim=1)  # (1, K, *sub_shape)
+        A_cat = atlases_t if is_cat else torch.cat(atlases_t, dim=1)  # (1, K, *sub_shape)
         p_sum = _box_sum_chunked(A_cat, rad)
         p2_sum = _box_sum_chunked(A_cat * A_cat, rad)
         tp_sum = _box_sum_chunked(target_t * A_cat, rad)
-        del A_cat
+        if not is_cat:
+            del A_cat
         cross = tp_sum - p_sum * t_sum / kernel_vol
         p_var = torch.clamp(p2_sum - p_sum * p_sum / kernel_vol, min=1e-4)
         ncc = torch.clamp(cross / (torch.sqrt(t_var * p_var) + 1e-4), min=0.0)
         ncc_X = ncc.reshape(K, N)[:, xidx].T.contiguous()
-        return _patch_weights(ncc_X, beta)
+        w_mk = _patch_weights(ncc_X, beta)
+        return w_mk.T.contiguous() if return_km else w_mk
+
+    pairs = [(i, j) for i in range(K) for j in range(i, K)]
+    n_pairs = len(pairs)
+    pair_chunk_sz = 64 if dev.type != "cpu" else 32
+
     if patch_norm:
         S_t, S_tt = _box_sum(target_t, rad), _box_sum(target_t * target_t, rad)
         C_tt = S_tt - S_t * S_t / kernel_vol
         s_t = torch.sqrt(torch.clamp_min(C_tt, _VAR_FLOOR))
-        A_cat = torch.cat(atlases_t, dim=1)
+        A_cat = atlases_t if is_cat else torch.cat(atlases_t, dim=1)
         S_a = _box_sum_chunked(A_cat, rad)
         C_aa = _box_sum_chunked(A_cat * A_cat, rad) - S_a * S_a / kernel_vol
         s_a = torch.sqrt(torch.clamp_min(C_aa, _VAR_FLOOR))
         r_t_all = ((_box_sum_chunked(A_cat * target_t, rad) - S_a * S_t / kernel_vol) / (s_a * s_t)).reshape(K, N)[:, xidx]
         r_tt = flat(C_tt / (s_t * s_t))[xidx]
-        G = torch.empty((MX, K, K), dtype=torch.float32, device=dev)
-        pairs = [(i, j) for i in range(K) for j in range(i, K)]
-        for ps in range(0, len(pairs), 32):
-            pchunk = pairs[ps : ps + 32]
+        g_tri = torch.empty((n_pairs, MX), dtype=torch.float32, device=dev)
+        for ps in range(0, n_pairs, pair_chunk_sz):
+            pchunk = pairs[ps : ps + pair_chunk_sz]
             ii = [p[0] for p in pchunk]
             jj = [p[1] for p in pchunk]
             prod = A_cat[:, ii] * A_cat[:, jj]
             r_ij_c = ((_box_sum(prod, rad) - S_a[:, ii] * S_a[:, jj] / kernel_vol) / (s_a[:, ii] * s_a[:, jj])).reshape(len(pchunk), N)[:, xidx]
             del prod
-            for ci, (i, j) in enumerate(pchunk):
-                g = r_ij_c[ci] - r_t_all[i] - r_t_all[j] + r_tt
-                G[:, i, j] = g
-                if i != j:
-                    G[:, j, i] = g
-        del A_cat
-        return _wang_weights(G, beta, rho, solver, nonnegative, stats)
+            g_tri[ps : ps + len(pchunk)] = r_ij_c - r_t_all[ii] - r_t_all[jj] + r_tt.unsqueeze(0)
+        if not is_cat:
+            del A_cat
+        if solver == "cholesky" and K <= _UNROLLED_MAX_K:
+            from .core.kernels import fused_jlf_wang_weights_tri
 
-    absd = torch.cat([(A - target_t).abs() for A in atlases_t], dim=1)  # (1, K, *sub_shape)
-    G = torch.empty((MX, K, K), dtype=torch.float32, device=dev)
-    pairs = [(i, j) for i in range(K) for j in range(i, K)]
-    for ps in range(0, len(pairs), 32):
-        pchunk = pairs[ps : ps + 32]
+            fast_res = fused_jlf_wang_weights_tri(g_tri, K, beta, rho, nonnegative, p_eff=None, shrink_c=_SHRINK_C)
+            if fast_res is not None:
+                w_km, n_bad, bad_m = fast_res
+                if n_bad > 0 and bad_m is not None:
+                    bad_idx = bad_m.nonzero(as_tuple=False).squeeze(1)
+                    g_bad = _tri_to_symmetric_g(g_tri, K, bad_idx)
+                    w_bad = _wang_weights(g_bad, beta, rho, solver, nonnegative, stats, p_eff=None)
+                    w_km[:, bad_idx] = w_bad.T
+                del g_tri
+                return w_km if return_km else w_km.T.contiguous()
+        G = _tri_to_symmetric_g(g_tri, K)
+        del g_tri
+        w_mk = _wang_weights(G, beta, rho, solver, nonnegative, stats)
+        return w_mk.T.contiguous() if return_km else w_mk
+
+    absd = (atlases_t - target_t).abs() if is_cat else torch.cat([(A - target_t).abs() for A in atlases_t], dim=1)
+    g_tri = torch.empty((n_pairs, MX), dtype=torch.float32, device=dev)
+    for ps in range(0, n_pairs, pair_chunk_sz):
+        pchunk = pairs[ps : ps + pair_chunk_sz]
         ii = [p[0] for p in pchunk]
         jj = [p[1] for p in pchunk]
         prod = absd[:, ii] * absd[:, jj]
-        g_chunk = (_box_sum(prod, rad) / kernel_vol).reshape(len(pchunk), N)[:, xidx]
+        g_tri[ps : ps + len(pchunk)] = (_box_sum(prod, rad) / kernel_vol).reshape(len(pchunk), N)[:, xidx]
         del prod
-        for ci, (i, j) in enumerate(pchunk):
-            G[:, i, j] = g_chunk[ci]
-            if i != j:
-                G[:, j, i] = g_chunk[ci]
     del absd
     p_eff = flat(_box_sum(torch.ones_like(target_t), rad))[xidx]  # in-image voxels per patch
-    return _wang_weights(G, beta, rho, solver, nonnegative, stats, p_eff=p_eff)
+    if solver == "cholesky" and K <= _UNROLLED_MAX_K:
+        from .core.kernels import fused_jlf_wang_weights_tri
+
+        fast_res = fused_jlf_wang_weights_tri(g_tri, K, beta, rho, nonnegative, p_eff=p_eff, shrink_c=_SHRINK_C)
+        if fast_res is not None:
+            w_km, n_bad, bad_m = fast_res
+            if n_bad > 0 and bad_m is not None:
+                bad_idx = bad_m.nonzero(as_tuple=False).squeeze(1)
+                g_bad = _tri_to_symmetric_g(g_tri, K, bad_idx)
+                w_bad = _wang_weights(g_bad, beta, rho, solver, nonnegative, stats, p_eff=p_eff[bad_idx])
+                w_km[:, bad_idx] = w_bad.T
+            del g_tri
+            return w_km if return_km else w_km.T.contiguous()
+    G = _tri_to_symmetric_g(g_tri, K)
+    del g_tri
+    w_mk = _wang_weights(G, beta, rho, solver, nonnegative, stats, p_eff=p_eff)
+    return w_mk.T.contiguous() if return_km else w_mk
 
 
 def _vote_parcellation(
-    labels_ext_p: list[torch.Tensor],
-    labels_sel_p: list[torch.Tensor],
+    labels_ext_p: list[torch.Tensor] | torch.Tensor,
+    labels_sel_p: list[torch.Tensor] | torch.Tensor,
     didx: torch.Tensor,
     lmin_orig: torch.Tensor,
     W_full: torch.Tensor | None,
@@ -472,29 +580,38 @@ def _vote_parcellation(
     dev: torch.device,
 ) -> tuple[ants.ANTsImage, ants.ANTsImage, dict[int, ants.ANTsImage]]:
     """Vote one parcellation from shared ``W_full`` (or ``W_pooled_full`` when ``r_search == 0``)."""
-    K = len(labels_ext_p)
+    is_stacked = isinstance(labels_ext_p, torch.Tensor)
+    K = int(labels_ext_p.shape[0]) if is_stacked else len(labels_ext_p)
     dim = len(sub_shape)
     N = int(np.prod(sub_shape))
     M = int(didx.numel())
 
     u_labels, labels_ext_dense = _remap_labels_compact(labels_ext_p, dev)
     num_classes = int(u_labels.numel())
-    seg_flat = lmin_orig.clone()
+    seg_flat = lmin_orig.to(torch.long) if lmin_orig.dtype != torch.long else lmin_orig.clone()
     P = None
 
     if M > 0:
         P = torch.zeros((M, num_classes), dtype=torch.float32, device=dev)
-        rows = torch.arange(M, device=dev)
         if r_search == 0:
             # Exact identity at zero search offset: L_i(n) is independent of patch centre x = n + delta,
             # so sum_{delta in [-rad, rad]^d} W_i(n + delta) * 1[L_i(n)=c] = (_box_sum(W_i, rad)[n]) * 1[L_i(n)=c].
             # Row-indexed accumulation over K atlases has strictly unique rows per step -> 100% deterministic.
             assert W_pooled_full is not None
-            for i in range(K):
-                lab_i_d = labels_ext_dense[i].reshape(-1)[didx]
-                P[rows, lab_i_d] += W_pooled_full[i, didx]
+            w_d = W_pooled_full[:, didx]
+            if isinstance(labels_ext_dense, torch.Tensor):
+                lab_d = labels_ext_dense[:, didx].to(torch.long)
+                for i in range(K):
+                    P.scatter_add_(1, lab_d[i].unsqueeze(1), w_d[i].unsqueeze(1))
+                del lab_d
+            else:
+                for i in range(K):
+                    lab_i_d = labels_ext_dense[i].reshape(-1)[didx].to(torch.long)
+                    P.scatter_add_(1, lab_i_d.unsqueeze(1), w_d[i].unsqueeze(1))
+            del w_d
         else:
-            assert W_full is not None
+            assert W_full is not None and isinstance(labels_ext_dense, list)
+            rows = torch.arange(M, device=dev)
             ext_shape = [n + 2 * margin for n in sub_shape]
             st = [int(np.prod(ext_shape[d + 1:])) for d in range(dim)]
             rem, base = didx, torch.zeros_like(didx)
@@ -628,16 +745,16 @@ def joint_label_fusion_multi(
                 f"atlas_images ({K}) and atlas_labels_dict[{p_name!r}] ({len(lbl_seq)}) must have equal non-zero length"
             )
 
-    target_arr = target_image.numpy()
+    target_arr = _ants_view(target_image)
     shape = target_arr.shape
 
     if mask is not None:
-        roi_mask = mask.numpy() > 0.5
+        roi_mask = _ants_view(mask) > 0.5
     else:
         roi_mask = np.zeros(shape, dtype=bool)
         for lbl_seq in atlas_labels_dict.values():
             for lbl in lbl_seq:
-                roi_mask |= (lbl.numpy() > 0.5)
+                roi_mask |= (_ants_view(lbl) > 0.5)
 
     dev_name = auto_detect_device(requested_device=device)
     info_common = {"mode": mode, "r_search": r_search, "device": dev_name, "solver": solver, "beta": beta, "rho": rho}
@@ -691,14 +808,37 @@ def joint_label_fusion_multi(
     dev = torch.device(dev_name)
     to_f = lambda a: torch.from_numpy(np.ascontiguousarray(a)).unsqueeze(0).unsqueeze(0).to(dtype=torch.float32, device=dev)  # noqa: E731
     target_t = to_f(target_crop)
-    atlases_t = [to_f(_crop(img.numpy())) for img in atlas_images]
-    labels_ext_by_p: dict[str, list[torch.Tensor]] = {
-        p_name: [
-            torch.from_numpy(np.ascontiguousarray(_crop(lbl.numpy()))).unsqueeze(0).unsqueeze(0).to(dtype=torch.long, device=dev)
-            for lbl in lbl_seq
-        ]
-        for p_name, lbl_seq in atlas_labels_dict.items()
-    }
+    if r_search == 0:
+        # Single batched CPU pack + 1 H2D upload for all K atlases, and int32 (4B) per parcellation
+        atl_np = np.empty((1, K, *sub_shape), dtype=np.float32)
+        for k_i, img in enumerate(atlas_images):
+            atl_np[0, k_i] = _ants_view(img)[slicer]
+        atlases_t: list[torch.Tensor] | torch.Tensor = torch.from_numpy(atl_np).to(dtype=torch.float32, device=dev)
+        del atl_np
+
+        labels_ext_by_p: dict[str, list[torch.Tensor] | torch.Tensor] = {}
+        for p_name, lbl_seq in atlas_labels_dict.items():
+            first_crop = _ants_view(lbl_seq[0])[slicer]
+            use_i32 = _fits_i32(first_crop)
+            lbl_np = np.empty((K, N), dtype=np.int32 if use_i32 else np.int64)
+            lbl_np[0] = first_crop.reshape(-1)
+            for k_i in range(1, K):
+                c_k = _ants_view(lbl_seq[k_i])[slicer]
+                if use_i32 and not _fits_i32(c_k):
+                    lbl_np = lbl_np.astype(np.int64)
+                    use_i32 = False
+                lbl_np[k_i] = c_k.reshape(-1)
+            labels_ext_by_p[p_name] = torch.from_numpy(lbl_np).to(device=dev)
+            del lbl_np
+    else:
+        atlases_t = [to_f(_crop(_ants_view(img))) for img in atlas_images]
+        labels_ext_by_p = {
+            p_name: [
+                torch.from_numpy(np.ascontiguousarray(_crop(_ants_view(lbl)))).unsqueeze(0).unsqueeze(0).to(dtype=torch.long, device=dev)
+                for lbl in lbl_seq
+            ]
+            for p_name, lbl_seq in atlas_labels_dict.items()
+        }
 
     _sync(dev)
     t_a = time.perf_counter()
@@ -706,18 +846,19 @@ def joint_label_fusion_multi(
     target_ext = None
     atlases_ext = None
     if r_search > 0:
+        assert isinstance(atlases_t, list)
         offsets = _search_offsets(r_search, dim)
         atlases_ext, target_ext = atlases_t, to_f(_crop(target_arr))
         atlases_t, off_ids, frac_shifted = _search_best_patch_offsets(
             target_t, atlases_ext, offsets, margin, rad, sub_shape, roi_mask[slicer], dev
         )
-        labels_sel_by_p = {
-            p_name: _gather_selected_labels(l_ext, off_ids, offsets, sub_shape, margin, dev)
+        labels_sel_by_p: dict[str, list[torch.Tensor] | torch.Tensor] = {
+            p_name: _gather_selected_labels(l_ext, off_ids, offsets, sub_shape, margin, dev)  # type: ignore[arg-type]
             for p_name, l_ext in labels_ext_by_p.items()
         }
     else:
         offsets = [(0,) * dim]
-        off_ids = [torch.zeros((1, 1, *sub_shape), dtype=torch.long, device=dev) for _ in range(K)]
+        off_ids = []
         labels_sel_by_p = labels_ext_by_p
     _sync(dev)
     t_search = time.perf_counter() - t_a
@@ -729,7 +870,7 @@ def joint_label_fusion_multi(
     dis_union = torch.zeros(N, dtype=torch.bool, device=dev)
 
     for p_name, l_sel in labels_sel_by_p.items():
-        lab_stack = torch.cat([l[0, 0].reshape(1, -1) for l in l_sel], dim=0)
+        lab_stack = l_sel if isinstance(l_sel, torch.Tensor) else torch.cat([l[0, 0].reshape(1, -1) for l in l_sel], dim=0)
         lmin = lab_stack.amin(dim=0)
         if skip_consensus:
             dis_p = lmin != lab_stack.amax(dim=0)
@@ -749,9 +890,9 @@ def joint_label_fusion_multi(
         xidx = torch.empty(0, dtype=torch.long, device=dev)
 
     stats = {"cholesky_failed": 0}
-    w_X = None
+    w_km = None
     if M_union > 0:
-        w_X = _compute_weights_on_solve_set(
+        w_km = _compute_weights_on_solve_set(
             target_t=target_t,
             atlases_t=atlases_t,
             target_ext=target_ext,
@@ -771,6 +912,7 @@ def joint_label_fusion_multi(
             patch_norm=patch_norm,
             stats=stats,
             dev=dev,
+            return_km=True,
         )
     del target_ext, atlases_ext, target_t, atlases_t
     _sync(dev)
@@ -780,10 +922,10 @@ def joint_label_fusion_multi(
     W_full = None
     W_pooled_full = None
     t_pool_start = time.perf_counter()
-    if M_union > 0 and w_X is not None:
+    if M_union > 0 and w_km is not None:
         W_full = torch.zeros((K, N), dtype=torch.float32, device=dev)
-        W_full[:, xidx] = w_X.T
-        del w_X
+        W_full[:, xidx] = w_km
+        del w_km
         if r_search == 0:
             W_pooled_full = _box_sum_chunked(W_full.reshape(1, K, *sub_shape), rad).reshape(K, N)
             del W_full

@@ -1184,3 +1184,494 @@ def test_mps_hardware_fused_separable_gaussian_3d():
                 out_ref = _ref_conv1d_gaussian_3d(inp_cpu, sig, mode=mode, channels_last=cl)
                 out_mps = separable_gaussian_filter(inp_mps, sig, mode=mode, channels_last=cl).cpu()
                 assert float((out_mps - out_ref).abs().max().item()) < 5e-7
+
+
+def test_cuda_tier1_inverse_spectral_anderson_and_ddiffeo_parity(monkeypatch):
+    """Verify host-compiled CUDA C++ twin parity & determinism for all Tier 1 kernels."""
+    from syntx.core.digital_diffeomorphism import (
+        _build_sparse_dual_fd_stencil,
+        _eval_chord_split,
+        _eval_sparse_row_step,
+        _precompute_sparse_row_bases,
+        _prepare_chord_eval_split,
+        enforce_digital_diffeomorphism_nd,
+    )
+    from syntx.core.inverse import update_inverse_field_nd, update_inverse_field_nd_anderson
+    from syntx.core.regularizers import (
+        apply_div_curl_green_operator,
+        apply_navier_green_operator,
+        apply_solenoidal_sobolev_operator,
+        project_solenoidal,
+    )
+    from syntx.core.smoothing import apply_sobolev_green_operator
+    from syntx.spatial import get_physical_grid_torch
+
+    torch.manual_seed(1401)
+    obl = _make_oblique_direction_3d(reflect_x=False)
+    spacing = (1.3, 0.95, 1.8)
+    origin = (-12.0, 8.0, 4.0)
+    shape_zyx = (12, 14, 16)
+    x_phys = get_physical_grid_torch(shape_zyx, spacing, origin, obl, torch.device("cpu"), torch.float32)
+
+    # 1. Reference outputs with custom kernels disabled
+    monkeypatch.setenv("SYNTX_DISABLE_CUSTOM_KERNELS", "1")
+    disp_inv = 0.22 * torch.randn(2, *shape_zyx, 3, dtype=torch.float32)
+    disp_inv[:, 0] = 0.0
+    disp_inv[:, -1] = 0.0
+    disp_inv[:, :, 0] = 0.0
+    disp_inv[:, :, -1] = 0.0
+    disp_inv[:, :, :, 0] = 0.0
+    disp_inv[:, :, :, -1] = 0.0
+    inv_and_ref = update_inverse_field_nd_anderson(
+        disp_inv, None, steps=4, m=4, spacing=spacing, origin=origin, direction=obl, X_phys=x_phys
+    )
+    inv_fp_ref = update_inverse_field_nd(
+        disp_inv, None, steps=4, spacing=spacing, origin=origin, direction=obl, X_phys=x_phys
+    )
+
+    vel = torch.randn(2, *shape_zyx, 3, dtype=torch.float32)
+    nav_ref = apply_navier_green_operator(vel, spacing=spacing, direction=obl)
+    dc_ref = apply_div_curl_green_operator(vel, spacing=spacing, direction=obl)
+    sol_sob_ref = apply_solenoidal_sobolev_operator(vel, spacing=spacing, direction=obl)
+    sol_proj_ref = project_solenoidal(vel, spacing=spacing, direction=obl)
+    sob_ref = apply_sobolev_green_operator(vel, alpha=1.75, spacing=spacing)
+
+    # Sparse DD stencil + chord + full enforce_digital_diffeomorphism_nd
+    u_fwd = 0.65 * torch.randn(2, *shape_zyx, 3, dtype=torch.float32)
+    u_fwd[:, 0] = 0.0
+    u_fwd[:, -1] = 0.0
+    u_fwd[:, :, 0] = 0.0
+    u_fwd[:, :, -1] = 0.0
+    u_fwd[:, :, :, 0] = 0.0
+    u_fwd[:, :, :, -1] = 0.0
+    u_inv = -0.85 * u_fwd
+    act_mask = torch.zeros((2, *shape_zyx), dtype=torch.bool)
+    act_mask[:, 2:-2, 2:-2, 2:-2] = torch.rand(2, shape_zyx[0] - 4, shape_zyx[1] - 4, shape_zyx[2] - 4) > 0.55
+    act_idx = torch.nonzero(act_mask.reshape(-1), as_tuple=False).squeeze(1)
+
+    d_rev = obl[::-1, ::-1]
+    d_rev_t = torch.tensor(d_rev.T.copy(), dtype=torch.float32)
+    s_d = float(np.linalg.det(np.linalg.inv(d_rev)))
+    steps_zyx = [spacing[2], spacing[1], spacing[0]]
+
+    st_ref = _build_sparse_dual_fd_stencil(act_mask, steps_zyx, torch.float32, include_4th=True)
+    u_pool0 = u_fwd.reshape(-1, 3)[st_ref["pool_flat"]].clone()
+    bases_ref = _precompute_sparse_row_bases(u_pool0, st_ref, d_rev_t, True, True)
+    d_act_0 = (0.15 * torch.randn(act_idx.numel(), 3, dtype=torch.float32)).requires_grad_(True)
+    d2_r, d4_r, dp_r, dm_r, sm_r = _eval_sparse_row_step(d_act_0, st_ref, bases_ref, s_d, True, True)
+    loss_st_r = d2_r.square().mean() + 0.5 * d4_r.square().mean() + 0.3 * dp_r.mean() - 0.2 * dm_r.mean() + 0.05 * sm_r
+    g_st_r = torch.autograd.grad(loss_st_r, d_act_0)[0]
+
+    act_mask_o = act_mask.roll(1, dims=2)
+    act_idx_o = torch.nonzero(act_mask_o.reshape(-1), as_tuple=False).squeeze(1)
+    lut_act_o = torch.full((u_fwd.numel() // 3,), -1, dtype=torch.long)
+    lut_act_o[act_idx_o] = torch.arange(act_idx_o.numel(), dtype=torch.long)
+    lut_act_s = torch.full((u_fwd.numel() // 3,), -1, dtype=torch.long)
+    lut_act_s[act_idx] = torch.arange(act_idx.numel(), dtype=torch.long)
+    x_flat = x_phys.expand(2, *shape_zyx, 3).reshape(-1, 3)
+    a_vox = torch.tensor((np.linalg.inv(obl[::-1, ::-1]).T / np.array(steps_zyx)).astype(np.float32))
+    b_vox = torch.tensor((-(np.array(origin[::-1]) @ np.linalg.inv(obl[::-1, ::-1]).T) / np.array(steps_zyx)).astype(np.float32))
+    err_mat = torch.eye(3, dtype=torch.float32)
+    vox_hi = torch.tensor([float(s - 1) for s in shape_zyx], dtype=torch.float32)
+    eval_mask = act_mask | act_mask_o
+    ch_ref, _ = _prepare_chord_eval_split(
+        eval_mask, act_mask, u_fwd.reshape(-1, 3), u_inv.reshape(-1, 3), lut_act_s,
+        x_flat, a_vox, b_vox, err_mat, vox_hi, shape_zyx,
+    )
+    # _prepare_chord_eval_split takes lut_act for self on mov_act_idx, and _eval_chord_split takes lut_act for other!
+    ch_ref_o, _ = _prepare_chord_eval_split(
+        eval_mask, act_mask, u_fwd.reshape(-1, 3), u_inv.reshape(-1, 3), lut_act_o,
+        x_flat, a_vox, b_vox, err_mat, vox_hi, shape_zyx,
+    )
+    ch_ref_o["mov_act_idx"] = ch_ref["mov_act_idx"]
+    ds_r = (0.1 * torch.randn(act_idx.numel(), 3, dtype=torch.float32)).requires_grad_(True)
+    do_r = (0.1 * torch.randn(act_idx_o.numel(), 3, dtype=torch.float32)).requires_grad_(True)
+    c_all_r = _eval_chord_split(
+        ch_ref_o, ds_r, do_r, u_inv.reshape(-1, 3), lut_act_o, a_vox, b_vox, err_mat, vox_hi, shape_zyx
+    )
+    g_ds_r, g_do_r = torch.autograd.grad(c_all_r.square().sum(), (ds_r, do_r))
+
+    dd_f_ref, dd_i_ref = enforce_digital_diffeomorphism_nd(
+        u_fwd.clone(), u_inv.clone(), spacing=spacing, origin=origin, direction=obl,
+        X_phys=x_phys, steps=6,
+    )
+
+    # 2. Enable host-compiled CUDA C++ twin
+    monkeypatch.delenv("SYNTX_DISABLE_CUSTOM_KERNELS", raising=False)
+    monkeypatch.setattr(K, "_DISABLE_CUSTOM_KERNELS", False)
+    monkeypatch.setattr(K, "_CUDA_NVRTC_FAILED", False)
+    monkeypatch.setattr(K, "_CUDA_KERNEL_CACHE", {})
+    monkeypatch.setattr(K, "has_mps_shader_backend", lambda device=None: False)
+    monkeypatch.setattr(K, "has_cuda_nvrtc_backend", lambda device=None: not K._custom_kernels_disabled())
+    monkeypatch.setattr(torch.cuda, "_compile_kernel", _make_host_cuda_compiler(), raising=False)
+
+    # 2a. vec3_affine_3d with subtract_x=True
+    base_v = torch.randn(1, 8, 9, 10, 3, dtype=torch.float32)
+    disp_v = torch.randn(2, 8, 9, 10, 3, dtype=torch.float32)
+    m_v = torch.randn(3, 3, dtype=torch.float32)
+    b_v = torch.randn(3, dtype=torch.float32)
+    out_sub = K.fused_vec3_affine_3d(disp_v, m_v, bias=b_v, add_base=base_v, subtract_x=True)
+    ref_sub = ((base_v - disp_v).reshape(-1, 3) @ m_v + b_v).view_as(disp_v)
+    assert out_sub is not None and float((out_sub - ref_sub).abs().max().item()) < 1e-6
+
+    # 2b. On-device Anderson reduce_and_solve_m5 (solve_spd_fn=None)
+    r_hist = [torch.randn(2, 6000, dtype=torch.float32) for _ in range(5)]
+    g_hist = [torch.randn(2, 6000, dtype=torch.float32) for _ in range(5)]
+    eye_reg = 1e-4 * torch.eye(5, dtype=torch.float32)
+    v_gpu_spd = K.fused_anderson_step_m5(r_hist[-1], g_hist[-1], r_hist, g_hist, eye_reg, None)
+    v_cpu_spd = K.fused_anderson_step_m5(
+        r_hist[-1], g_hist[-1], r_hist, g_hist, eye_reg, lambda g, r: torch.linalg.solve(g, r).transpose(1, 2)
+    )
+    assert v_gpu_spd is not None and ("anderson_3d", "anderson_reduce_and_solve_m5") in K._CUDA_KERNEL_CACHE
+    assert float((v_gpu_spd - v_cpu_spd).abs().max().item()) < 5e-6
+
+    # 2c. Fused 3-D inverse residual + FP step + Anderson
+    inv_and_cu1 = update_inverse_field_nd_anderson(
+        disp_inv, None, steps=4, m=4, spacing=spacing, origin=origin, direction=obl, X_phys=x_phys
+    )
+    inv_and_cu2 = update_inverse_field_nd_anderson(
+        disp_inv, None, steps=4, m=4, spacing=spacing, origin=origin, direction=obl, X_phys=x_phys
+    )
+    inv_fp_cu = update_inverse_field_nd(
+        disp_inv, None, steps=4, spacing=spacing, origin=origin, direction=obl, X_phys=x_phys
+    )
+    assert ("inverse_3d", "inv_residual_blocks_3d") in K._CUDA_KERNEL_CACHE
+    assert ("inverse_3d", "inv_fp_step_and_diff_3d") in K._CUDA_KERNEL_CACHE
+    assert torch.equal(inv_and_cu1, inv_and_cu2), "CUDA inverse Anderson must be bitwise deterministic"
+    assert float((inv_and_cu1 - inv_and_ref).abs().max().item()) < 5e-6
+    assert float((inv_fp_cu - inv_fp_ref).abs().max().item()) < 5e-6
+
+    # 2d. Fused 3-D spectral Helmholtz/Navier/Div-Curl/Solenoidal/Sobolev
+    nav_cu = apply_navier_green_operator(vel, spacing=spacing, direction=obl)
+    dc_cu = apply_div_curl_green_operator(vel, spacing=spacing, direction=obl)
+    sol_sob_cu = apply_solenoidal_sobolev_operator(vel, spacing=spacing, direction=obl)
+    sol_proj_cu = project_solenoidal(vel, spacing=spacing, direction=obl)
+    sob_cu = apply_sobolev_green_operator(vel, alpha=1.75, spacing=spacing)
+    assert ("spectral_3d", "spectral_helmholtz_inplace_3d") in K._CUDA_KERNEL_CACHE
+    assert float((nav_cu - nav_ref).abs().max().item()) < 2e-6
+    assert float((dc_cu - dc_ref).abs().max().item()) < 2e-6
+    assert float((sol_sob_cu - sol_sob_ref).abs().max().item()) < 2e-6
+    assert float((sol_proj_cu - sol_proj_ref).abs().max().item()) < 2e-6
+    assert float((sob_cu - sob_ref).abs().max().item()) < 2e-6
+
+    # 2e. Exact q64 carry-save deterministic scatter-add
+    idx_sc = torch.randint(0, 37, (2500,), dtype=torch.int64)
+    src_sc = torch.randn(2500, 3, dtype=torch.float32) * 17.5
+    dst1 = torch.zeros(37, 3, dtype=torch.float32)
+    dst2 = torch.zeros(37, 3, dtype=torch.float32)
+    assert K.fused_deterministic_scatter_add_f32(dst1, idx_sc, src_sc, add_into_dst=False) is True
+    assert K.fused_deterministic_scatter_add_f32(dst2, idx_sc, src_sc, add_into_dst=False) is True
+    assert ("ddiffeo_3d", "q64_scatter_accum_f32") in K._CUDA_KERNEL_CACHE
+    assert torch.equal(dst1, dst2), "q64 scatter-add must be bitwise deterministic"
+    dst_f64 = torch.zeros(37, 3, dtype=torch.float64)
+    dst_f64.index_add_(0, idx_sc, src_sc.double())
+    assert float((dst1 - dst_f64.float()).abs().max().item()) < 1e-6
+
+    # 2f. Sparse DD row step + chord evaluation + full enforce_digital_diffeomorphism_nd
+    st_cu = _build_sparse_dual_fd_stencil(act_mask, steps_zyx, torch.float32, include_4th=True)
+    assert "idx13_i32" in st_cu
+    bases_cu = _precompute_sparse_row_bases(u_pool0, st_cu, d_rev_t, True, True)
+    assert "m2_9" in bases_cu
+    d_act_cu = d_act_0.detach().clone().requires_grad_(True)
+    d2_c, d4_c, dp_c, dm_c, sm_c = _eval_sparse_row_step(d_act_cu, st_cu, bases_cu, s_d, True, True)
+    loss_st_c = d2_c.square().mean() + 0.5 * d4_c.square().mean() + 0.3 * dp_c.mean() - 0.2 * dm_c.mean() + 0.05 * sm_c
+    g_st_c = torch.autograd.grad(loss_st_c, d_act_cu)[0]
+    assert ("ddiffeo_3d", "dd_sparse_row_fwd_3d") in K._CUDA_KERNEL_CACHE
+    assert ("ddiffeo_3d", "dd_sparse_row_bwd_q64_3d") in K._CUDA_KERNEL_CACHE
+    assert float((d2_c - d2_r).abs().max().item()) < 5e-6
+    assert float((d4_c - d4_r).abs().max().item()) < 5e-6
+    assert float((g_st_c - g_st_r).abs().max().item()) < 5e-6
+
+    ch_cu_s, _ = _prepare_chord_eval_split(
+        eval_mask, act_mask, u_fwd.reshape(-1, 3), u_inv.reshape(-1, 3), lut_act_s,
+        x_flat, a_vox, b_vox, err_mat, vox_hi, shape_zyx,
+    )
+    ch_cu, _ = _prepare_chord_eval_split(
+        eval_mask, act_mask, u_fwd.reshape(-1, 3), u_inv.reshape(-1, 3), lut_act_o,
+        x_flat, a_vox, b_vox, err_mat, vox_hi, shape_zyx,
+    )
+    ch_cu["mov_act_idx"] = ch_cu_s["mov_act_idx"]
+    ch_cu["mov_act_i32"] = ch_cu_s["mov_act_i32"]
+    assert "mov_act_i32" in ch_cu
+    ds_c = ds_r.detach().clone().requires_grad_(True)
+    do_c = do_r.detach().clone().requires_grad_(True)
+    c_all_c = _eval_chord_split(
+        ch_cu, ds_c, do_c, u_inv.reshape(-1, 3), lut_act_o, a_vox, b_vox, err_mat, vox_hi, shape_zyx
+    )
+    g_ds_c, g_do_c = torch.autograd.grad(c_all_c.square().sum(), (ds_c, do_c))
+    assert ("ddiffeo_3d", "dd_chord_mov_fwd_3d") in K._CUDA_KERNEL_CACHE
+    assert ("ddiffeo_3d", "dd_chord_mov_bwd_q64_3d") in K._CUDA_KERNEL_CACHE
+    assert float((c_all_c - c_all_r).abs().max().item()) < 5e-6
+    assert float((g_ds_c - g_ds_r).abs().max().item()) / float(g_ds_r.abs().max().item() + 1e-8) < 1e-5
+    assert float((g_do_c - g_do_r).abs().max().item()) / float(g_do_r.abs().max().item() + 1e-8) < 1e-5
+
+    dd_f_cu1, dd_i_cu1 = enforce_digital_diffeomorphism_nd(
+        u_fwd.clone(), u_inv.clone(), spacing=spacing, origin=origin, direction=obl,
+        X_phys=x_phys, steps=6,
+    )
+    dd_f_cu2, dd_i_cu2 = enforce_digital_diffeomorphism_nd(
+        u_fwd.clone(), u_inv.clone(), spacing=spacing, origin=origin, direction=obl,
+        X_phys=x_phys, steps=6,
+    )
+    assert torch.equal(dd_f_cu1, dd_f_cu2) and torch.equal(dd_i_cu1, dd_i_cu2)
+    assert float((dd_f_cu1 - dd_f_ref).abs().mean().item()) < 5e-5
+    assert float((dd_i_cu1 - dd_i_ref).abs().mean().item()) < 5e-5
+    assert float((dd_f_cu1 - dd_f_ref).abs().max().item()) < 5e-3
+    assert float((dd_i_cu1 - dd_i_ref).abs().max().item()) < 5e-3
+
+
+@pytest.mark.skipif(
+    not torch.backends.mps.is_available() or os.environ.get("SYNTX_DEVICE", "").lower() == "cpu",
+    reason="MPS hardware check skipped when MPS is unavailable or SYNTX_DEVICE=cpu",
+)
+def test_mps_hardware_tier1_inverse_spectral_parzen_and_ddiffeo_parity():
+    """Verify MPS Metal hardware parity & 2x bitwise determinism for all Tier 1 kernels."""
+    from syntx.core.digital_diffeomorphism import enforce_digital_diffeomorphism_nd
+    from syntx.core.inverse import update_inverse_field_nd_anderson
+    from syntx.core.regularizers import apply_navier_green_operator
+    from syntx.spatial import get_physical_grid_torch
+
+    dev = torch.device("mps")
+    torch.manual_seed(1501)
+    obl = _make_oblique_direction_3d(reflect_x=False)
+    spacing = (1.2, 1.0, 1.5)
+    origin = (-5.0, 6.0, -3.0)
+    shape_zyx = (12, 14, 16)
+
+    # 1. 64-thread Parzen MI 1-sided & 2-sided
+    fi_1d = torch.empty(2048, dtype=torch.float32).uniform_(-1.0, 1.0)
+    mv_cpu = torch.empty(4, 2048, dtype=torch.float32).uniform_(-1.05, 1.05)
+    idx4_cpu, w4_cpu, _ = K.prepack_fixed_parzen_sparse4(fi_1d, num_bins=32)
+    mv_ref = mv_cpu.clone().requires_grad_(True)
+    l_ref = K.RegisterParzenMattesMIFunction.apply(mv_ref, idx4_cpu, w4_cpu, 32, -1.0, 1.0, 2.0, None)
+    g_ref = torch.autograd.grad(l_ref.sum(), mv_ref)[0]
+
+    mv_mps1 = mv_cpu.to(dev).requires_grad_(True)
+    l_mps1 = K.RegisterParzenMattesMIFunction.apply(mv_mps1, idx4_cpu.to(dev), w4_cpu.to(dev), 32, -1.0, 1.0, 2.0, None)
+    g_mps1 = torch.autograd.grad(l_mps1.sum(), mv_mps1)[0]
+    mv_mps2 = mv_cpu.to(dev).requires_grad_(True)
+    l_mps2 = K.RegisterParzenMattesMIFunction.apply(mv_mps2, idx4_cpu.to(dev), w4_cpu.to(dev), 32, -1.0, 1.0, 2.0, None)
+    g_mps2 = torch.autograd.grad(l_mps2.sum(), mv_mps2)[0]
+    assert torch.equal(l_mps1, l_mps2) and torch.equal(g_mps1, g_mps2)
+    assert float((l_mps1.cpu() - l_ref).abs().max().item()) < 5e-6
+    assert float((g_mps1.cpu() - g_ref).abs().max().item()) < 5e-6
+
+    # 2. Spectral Navier & Inverse Anderson & Digital Diffeomorphism
+    vel_cpu = torch.randn(2, *shape_zyx, 3, dtype=torch.float32)
+    nav_cpu = apply_navier_green_operator(vel_cpu, spacing=spacing, direction=obl)
+    nav_mps = apply_navier_green_operator(vel_cpu.to(dev), spacing=spacing, direction=obl).cpu()
+    assert float((nav_mps - nav_cpu).abs().max().item()) < 2e-6
+
+    x_cpu = get_physical_grid_torch(shape_zyx, spacing, origin, obl, torch.device("cpu"), torch.float32)
+    x_mps = x_cpu.to(dev)
+    u_cpu = 0.65 * torch.randn(2, *shape_zyx, 3, dtype=torch.float32)
+    u_cpu[:, 0] = 0.0
+    u_cpu[:, -1] = 0.0
+    u_cpu[:, :, 0] = 0.0
+    u_cpu[:, :, -1] = 0.0
+    u_cpu[:, :, :, 0] = 0.0
+    u_cpu[:, :, :, -1] = 0.0
+    inv_cpu = update_inverse_field_nd_anderson(
+        0.3 * u_cpu, None, steps=4, m=4, spacing=spacing, origin=origin, direction=obl, X_phys=x_cpu
+    )
+    inv_mps1 = update_inverse_field_nd_anderson(
+        0.3 * u_cpu.to(dev), None, steps=4, m=4, spacing=spacing, origin=origin, direction=obl, X_phys=x_mps
+    )
+    inv_mps2 = update_inverse_field_nd_anderson(
+        0.3 * u_cpu.to(dev), None, steps=4, m=4, spacing=spacing, origin=origin, direction=obl, X_phys=x_mps
+    )
+    assert torch.equal(inv_mps1, inv_mps2)
+    assert float((inv_mps1.cpu() - inv_cpu).abs().max().item()) < 5e-6
+
+    dd_f_cpu, dd_i_cpu = enforce_digital_diffeomorphism_nd(
+        u_cpu.clone(), -0.85 * u_cpu, spacing=spacing, origin=origin, direction=obl,
+        X_phys=x_cpu, steps=6,
+    )
+    dd_f_mps1, dd_i_mps1 = enforce_digital_diffeomorphism_nd(
+        u_cpu.to(dev), (-0.85 * u_cpu).to(dev), spacing=spacing, origin=origin, direction=obl,
+        X_phys=x_mps, steps=6,
+    )
+    dd_f_mps2, dd_i_mps2 = enforce_digital_diffeomorphism_nd(
+        u_cpu.to(dev), (-0.85 * u_cpu).to(dev), spacing=spacing, origin=origin, direction=obl,
+        X_phys=x_mps, steps=6,
+    )
+    assert torch.equal(dd_f_mps1, dd_f_mps2) and torch.equal(dd_i_mps1, dd_i_mps2)
+    assert float((dd_f_mps1.cpu() - dd_f_cpu).abs().mean().item()) < 5e-5
+    assert float((dd_i_mps1.cpu() - dd_i_cpu).abs().mean().item()) < 5e-5
+    assert float((dd_f_mps1.cpu() - dd_f_cpu).abs().max().item()) < 5e-3
+    assert float((dd_i_mps1.cpu() - dd_i_cpu).abs().max().item()) < 5e-3
+
+
+def test_cuda_and_mps_jlf_wang_cholesky_tri_k32_parity(monkeypatch):
+    """Verify CUDA C++ twin & MPS Metal parity for fused_jlf_wang_weights_tri (K <= 32)."""
+    import importlib
+
+    jlf = importlib.import_module("syntx.joint_label_fusion")
+    torch.manual_seed(1707)
+    mx, k_atl = 1500, 12
+    e_mat = torch.rand(mx, k_atl, 25, dtype=torch.float32)
+    g_full = torch.bmm(e_mat, e_mat.transpose(1, 2)) / 25.0
+    p_eff = torch.full((mx,), 125.0, dtype=torch.float32)
+    p_eff[:200] = 60.0
+    g_tri = torch.stack([g_full[:, i, j] for i in range(k_atl) for j in range(i, k_atl)], dim=0).contiguous()
+
+    stats = {"cholesky_failed": 0}
+    w_ref = jlf._wang_weights(g_full.clone(), 4.0, 0.01, "cholesky", True, stats, p_eff=p_eff)
+    assert stats["cholesky_failed"] == 0
+
+    if torch.backends.mps.is_available() and os.environ.get("SYNTX_DEVICE", "").lower() != "cpu":
+        dev_m = torch.device("mps")
+        res_m1 = K.fused_jlf_wang_weights_tri(g_tri.to(dev_m), k_atl, 4.0, 0.01, True, p_eff=p_eff.to(dev_m))
+        res_m2 = K.fused_jlf_wang_weights_tri(g_tri.to(dev_m), k_atl, 4.0, 0.01, True, p_eff=p_eff.to(dev_m))
+        assert res_m1 is not None and res_m2 is not None and res_m1[1] == 0
+        assert torch.equal(res_m1[0], res_m2[0])
+        assert float((res_m1[0].T.cpu() - w_ref).abs().max().item()) < 5e-6
+
+    monkeypatch.delenv("SYNTX_DISABLE_CUSTOM_KERNELS", raising=False)
+    monkeypatch.setattr(K, "_DISABLE_CUSTOM_KERNELS", False)
+    monkeypatch.setattr(K, "_CUDA_NVRTC_FAILED", False)
+    monkeypatch.setattr(K, "_CUDA_KERNEL_CACHE", {})
+    monkeypatch.setattr(K, "has_mps_shader_backend", lambda device=None: False)
+    monkeypatch.setattr(K, "has_cuda_nvrtc_backend", lambda device=None: not K._custom_kernels_disabled())
+    monkeypatch.setattr(torch.cuda, "_compile_kernel", _make_host_cuda_compiler(), raising=False)
+
+    res_cu = K.fused_jlf_wang_weights_tri(g_tri, k_atl, 4.0, 0.01, True, p_eff=p_eff)
+    assert res_cu is not None and res_cu[1] == 0
+    assert ("jlf_3d", "jlf_wang_cholesky_tri_k32") in K._CUDA_KERNEL_CACHE
+    assert float((res_cu[0].T - w_ref).abs().max().item()) < 5e-6
+
+
+def test_cuda_and_mps_round2_tier1_kernels_parity(monkeypatch):
+    """Verify CUDA C++ twin & MPS Metal parity + 2x bitwise determinism for Section 11 Round 2 kernels."""
+    from syntx.core.digital_diffeomorphism import _active_lse_batched
+    from syntx.core.inverse import _scaled_sq_sum
+    from syntx.spatial import physical_disp_to_normalized_fast
+
+    torch.manual_seed(2026)
+
+    # 1. FusedDDChordSA3D vs ATen reference
+    k_other, n_sa = 64, 300
+    d_other_0 = 0.25 * torch.randn(k_other, 3, dtype=torch.float32)
+    base_sum = 0.5 * torch.randn(n_sa, 3, dtype=torch.float32)
+    in_sa = (torch.rand(n_sa, dtype=torch.float32) > 0.15).to(torch.float32)
+    a_sa_raw = torch.randint(-3, k_other, (n_sa, 8), dtype=torch.long)
+    a_sa_i32 = torch.where(a_sa_raw >= 0, a_sa_raw, -1).to(torch.int32).contiguous()
+    w_raw = torch.rand(n_sa, 8, dtype=torch.float32)
+    w_raw = w_raw / w_raw.sum(dim=1, keepdim=True).clamp_min(1e-6)
+    w_sa_f32 = (w_raw * (a_sa_raw >= 0).to(torch.float32)).contiguous()
+    err_mat = (torch.eye(3, dtype=torch.float32) + 0.08 * torch.randn(3, 3, dtype=torch.float32)).contiguous()
+    grad_out_sa = torch.randn(n_sa, dtype=torch.float32)
+
+    d_ref = d_other_0.clone().requires_grad_(True)
+    du_ref = (d_ref[a_sa_raw.clamp_min(0)] * w_sa_f32.unsqueeze(-1)).sum(dim=1)
+    r_ref = (base_sum + du_ref) @ err_mat
+    n_ref = (torch.sqrt((r_ref * r_ref).sum(dim=-1) + 1e-12) - 1e-6) * in_sa
+    (n_ref * grad_out_sa).sum().backward()
+    g_ref_sa = d_ref.grad.clone()
+
+    # 2. FusedDDHingeLSE1D vs _active_lse_batched + quadratic/linear hinge
+    x_low = 0.1 * torch.randn(4, 520, dtype=torch.float32)
+    thr_low = torch.full((4,), 0.08, dtype=torch.float32)
+    x_l_ref = x_low.clone().requires_grad_(True)
+    v_l = torch.relu(thr_low.unsqueeze(1) - x_l_ref)
+    loss_l_ref = 75.0 * _active_lse_batched(v_l, 25.0) + 100.0 * v_l.square().sum() + 30.0 * v_l.sum()
+    loss_l_ref.backward()
+    g_l_ref = x_l_ref.grad.clone()
+
+    x_up = 0.35 * torch.rand(1, 520, dtype=torch.float32)
+    thr_up = 0.15 + 0.10 * torch.rand(1, 520, dtype=torch.float32)
+    x_u_ref = x_up.clone().requires_grad_(True)
+    v_u = torch.relu(x_u_ref - thr_up)
+    loss_u_ref = 28.0 * _active_lse_batched(v_u, 22.0) + 12.0 * v_u.square().sum() + 0.20 * v_u.sum()
+    loss_u_ref.backward()
+    g_u_ref = x_u_ref.grad.clone()
+
+    # 3. fused_in_bounds_pair_3d & fused_syn_cfl_prepare_3d
+    sh = (10, 12, 14)
+    cn = 1.25 * (2.0 * torch.rand(1, *sh, 3) - 1.0)
+    yn = 1.25 * (2.0 * torch.rand(1, *sh, 3) - 1.0)
+    inb_ref = (((cn >= -1.0) & (cn <= 1.0)).all(dim=-1) & ((yn >= -1.0) & (yn <= 1.0)).all(dim=-1)).unsqueeze(1).to(torch.float32)
+
+    gl = torch.randn(1, *sh, 3)
+    gr = torch.randn(1, *sh, 3)
+    xp = 10.0 * torch.randn(1, *sh, 3)
+    wl = 0.5 * torch.randn(1, *sh, 3)
+    wr = 0.5 * torch.randn(1, *sh, 3)
+    sp = (1.2, 1.5, 2.0)
+    sp_t = torch.tensor(sp, dtype=torch.float32)
+    m_cfl = (0.05 * torch.eye(3) + 0.01 * torch.randn(3, 3)).contiguous()
+    b_cfl = torch.tensor([-0.2, 0.1, -0.3], dtype=torch.float32)
+    cfl_v = 0.6
+
+    mn_l = _scaled_sq_sum(gl, sp_t, divide=True).amax().sqrt().clamp(min=1e-8)
+    mn_r = _scaled_sq_sum(gr, sp_t, divide=True).amax().sqrt().clamp(min=1e-8)
+    dl_ref = 0.5 * (gl * (cfl_v / mn_l) - gr * (cfl_v / mn_r))
+    dr_ref = -dl_ref
+    cl_lag_ref = physical_disp_to_normalized_fast(xp, wl, m_cfl, b_cfl)
+    cr_lag_ref = physical_disp_to_normalized_fast(xp, wr, m_cfl, b_cfl)
+    cl_eul_ref = physical_disp_to_normalized_fast(xp, dl_ref, m_cfl, b_cfl, subtract=True)
+    cr_eul_ref = physical_disp_to_normalized_fast(xp, dr_ref, m_cfl, b_cfl, subtract=True)
+
+    def _check_on_dev(dev_obj: torch.device):
+        d1 = d_other_0.detach().clone().to(dev_obj).requires_grad_(True)
+        n1 = K.FusedDDChordSA3D.apply(d1, base_sum.to(dev_obj), in_sa.to(dev_obj), a_sa_i32.to(dev_obj), w_sa_f32.to(dev_obj), err_mat.to(dev_obj))
+        (n1 * grad_out_sa.to(dev_obj)).sum().backward()
+
+        d2 = d_other_0.detach().clone().to(dev_obj).requires_grad_(True)
+        n2 = K.FusedDDChordSA3D.apply(d2, base_sum.to(dev_obj), in_sa.to(dev_obj), a_sa_i32.to(dev_obj), w_sa_f32.to(dev_obj), err_mat.to(dev_obj))
+        (n2 * grad_out_sa.to(dev_obj)).sum().backward()
+        assert torch.equal(n1, n2) and torch.equal(d1.grad, d2.grad)
+        assert float((n1.cpu() - n_ref).abs().max().item()) < 5e-6
+        assert float((d1.grad.cpu() - g_ref_sa).abs().max().item()) < 5e-6
+
+        xl = x_low.detach().clone().to(dev_obj).requires_grad_(True)
+        ll, vml, xml = K.FusedDDHingeLSE1D.apply(xl, thr_low.to(dev_obj), True, False, 25.0, 75.0, 100.0, 30.0)
+        ll.backward()
+        assert abs(float(ll.item()) - float(loss_l_ref.item())) < 2e-3
+        assert float((xl.grad.cpu() - g_l_ref).abs().max().item()) < 5e-5
+        assert float((vml.cpu() - v_l.detach().amax(dim=1)).abs().max().item()) < 1e-6
+        assert float((xml.cpu() - x_low.amin(dim=1)).abs().max().item()) < 1e-6
+
+        xu = x_up.detach().clone().to(dev_obj).requires_grad_(True)
+        lu, vmu, xmu = K.FusedDDHingeLSE1D.apply(xu, thr_up.to(dev_obj), False, True, 22.0, 28.0, 12.0, 0.20)
+        lu.backward()
+        assert abs(float(lu.item()) - float(loss_u_ref.item())) < 1e-3
+        assert float((xu.grad.cpu() - g_u_ref).abs().max().item()) < 5e-5
+        assert float((vmu.cpu() - v_u.detach().amax(dim=1)).abs().max().item()) < 1e-6
+        assert float((xmu.cpu() - x_up.amin(dim=1)).abs().max().item()) < 1e-6
+
+        ib = K.fused_in_bounds_pair_3d(cn.to(dev_obj), yn.to(dev_obj))
+        assert ib is not None and torch.equal(ib.cpu(), inb_ref)
+
+        dl_cf, dr_cf, cl_lag, cr_lag = K.fused_syn_cfl_prepare_3d(
+            gl.to(dev_obj), gr.to(dev_obj), xp.to(dev_obj), wl.to(dev_obj), wr.to(dev_obj),
+            sp, cfl_v, m_cfl.to(dev_obj), b_cfl.to(dev_obj), antisymmetric=True, lagrangian=True,
+        )
+        assert float((dl_cf.movedim(1, -1).cpu() - dl_ref).abs().max().item()) < 5e-6
+        assert float((dr_cf.movedim(1, -1).cpu() - dr_ref).abs().max().item()) < 5e-6
+        assert float((cl_lag.cpu() - cl_lag_ref).abs().max().item()) < 5e-6
+        assert float((cr_lag.cpu() - cr_lag_ref).abs().max().item()) < 5e-6
+
+        dl_cl, dr_cl, cl_eul, cr_eul = K.fused_syn_cfl_prepare_3d(
+            gl.to(dev_obj), gr.to(dev_obj), xp.to(dev_obj), wl.to(dev_obj), wr.to(dev_obj),
+            sp, cfl_v, m_cfl.to(dev_obj), b_cfl.to(dev_obj), antisymmetric=True, lagrangian=False,
+        )
+        assert float((dl_cl.cpu() - dl_ref).abs().max().item()) < 5e-6
+        assert float((dr_cl.cpu() - dr_ref).abs().max().item()) < 5e-6
+        assert float((cl_eul.cpu() - cl_eul_ref).abs().max().item()) < 5e-6
+        assert float((cr_eul.cpu() - cr_eul_ref).abs().max().item()) < 5e-6
+
+    if torch.backends.mps.is_available() and os.environ.get("SYNTX_DEVICE", "").lower() != "cpu":
+        _check_on_dev(torch.device("mps"))
+
+    monkeypatch.delenv("SYNTX_DISABLE_CUSTOM_KERNELS", raising=False)
+    monkeypatch.setattr(K, "_DISABLE_CUSTOM_KERNELS", False)
+    monkeypatch.setattr(K, "_CUDA_NVRTC_FAILED", False)
+    monkeypatch.setattr(K, "_CUDA_KERNEL_CACHE", {})
+    monkeypatch.setattr(K, "has_mps_shader_backend", lambda device=None: False)
+    monkeypatch.setattr(K, "has_cuda_nvrtc_backend", lambda device=None: not K._custom_kernels_disabled())
+    monkeypatch.setattr(torch.cuda, "_compile_kernel", _make_host_cuda_compiler(), raising=False)
+    _check_on_dev(torch.device("cpu"))
+    assert ("r2_3d", "dd_chord_sa_fwd_3d") in K._CUDA_KERNEL_CACHE
+    assert ("r2_3d", "dd_hinge_stats_2d") in K._CUDA_KERNEL_CACHE
+    assert ("r2_3d", "syn_cfl_delta_coords_3d") in K._CUDA_KERNEL_CACHE
