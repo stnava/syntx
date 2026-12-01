@@ -3607,39 +3607,23 @@ def robust_cross_modal_rigid(
     aff_iterations: tuple = (100, 50),
     aff_shrink_factors: tuple = (4, 2),
     aff_smoothing_sigmas: tuple = (2, 1),
+    stage1_mode: str = 'auto',
+    return_warped: bool = True,
     verbose: bool = False,
 ) -> dict:
-    """Robust two-stage rigid registration for cross-modal image pairs (e.g. T1-to-PET,
-    T1-to-CT) where intensity statistics differ enough that a single-stage local optimizer
-    risks a poor local optimum without a good initializer.
+    """Robust, bitwise-deterministic two-stage PyTorch rigid registration for cross-modal pairs
+    (e.g. T1-to-PET, T1-to-CT, T1-slab-to-NM).
 
-    Stage 1 (coarse): ``robust_affine(..., dof='rigid')`` -- multi-start center-of-mass +
-    cone rotational perturbation search at very low resolution, absorbing large
-    inter-scanner table/orientation offsets. Both images are restricted to their own
-    foreground first (``moving`` to parenchyma via ``moving_mask``, or an Otsu fallback;
-    ``fixed`` to its largest-connected-component Otsu foreground) so a center-of-mass
-    estimate isn't dragged off by variable, subject-dependent neck/shoulder/table/halo
-    content -- head and neck coverage differs meaningfully between a T1 and a PET
-    acquisition even for the same subject, and an unmasked fixed image lets that
-    difference bias the coarse CoM/rotation search.
-    Stage 2 (fine): ``ants.registration(..., type_of_transform='Rigid')`` multi-resolution
-    Mattes Mutual Information gradient descent, initialized from Stage 1. This stage runs
-    on the RAW (unmasked) ``fixed``/``moving`` pair, not the foreground-masked images used
-    for Stage 1: Mattes MI needs real intensity texture inside and around the mask
-    boundary to discriminate a correct pose from a rotated one at full resolution, and
-    masking the moving image here (a bug present in an earlier revision of this function)
-    starves the fine stage of exactly that texture -- Stage 1's coarse search at low
-    resolution can lock onto a plausible-looking but wrong rotation (confirmed on real
-    T1-to-PET data: near-tied low-resolution candidate scores, differing only at the 4th
-    decimal, with the "winning" candidate sometimes being a ~24 degree wrong yaw), and
-    only an unmasked, full-resolution Stage 2 has enough signal to correct it. Passing the
-    masked moving image into Stage 2 removed that signal and let the wrong pose survive.
-
-    This is the one documented, blessed use of plain ``ants.registration`` in this
-    ecosystem for a fine local-refinement role that ``robust_affine`` itself doesn't cover
-    (a bounded multi-resolution gradient-descent polish after a robust global
-    initializer) -- callers should not reimplement this pattern themselves; call this
-    function instead so any future fix/tuning benefits every caller.
+    Stage 1 (coarse): ``robust_affine(..., dof='rigid')`` (or ``mode='com_only'`` when
+    ``stage1_mode='com_only'``) -- multi-start center-of-mass + cone rotational perturbation
+    search at coarse resolution on foreground-restricted images (``moving`` restricted via
+    ``moving_mask`` or Otsu; ``fixed`` restricted via ``fixed_mask`` or largest-component Otsu),
+    preventing variable neck/shoulder/table/halo coverage from biasing CoM/rotation capture.
+    Stage 2 (fine): single-start native PyTorch multi-resolution rigid Mattes Mutual Information
+    refinement (zero-atomic ``RegisterParzenMattesMIFunction``: coarse full-grid Adam capture +
+    fine strided full-grid strong-Wolfe L-BFGS polish), initialized from Stage 1 and evaluated on
+    the RAW (unmasked) ``fixed``/``moving`` pair so cortical/ventricular boundary contrast locks
+    rotation and translation into place without multi-threaded ITK C++ histogram reduction races.
 
     Parameters
     ----------
@@ -3688,66 +3672,106 @@ def robust_cross_modal_rigid(
     """
     t0 = time.time()
 
-    if moving_mask is not None:
-        mask_binary = ants.threshold_image(moving_mask, 0.5, 1.5)
-        moving_fgd = moving * mask_binary
+    eff_seed = 42 if seed is None else int(seed)
+    if stage1_mode == 'com_only':
+        if verbose:
+            print("[robust_cross_modal_rigid] Stage 1: CoM translation initialization...")
+        reg_coarse = robust_affine(
+            fixed=fixed, moving=moving, mode='com_only', dof='rigid', seed=eff_seed,
+            device=device, verbose=verbose, return_warped=False,
+        )
     else:
-        moving_fgd = moving * ants.threshold_image(moving, "Otsu", 1)
+        if moving_mask is not None:
+            mask_binary = ants.threshold_image(moving_mask, 0.5, 1.5)
+            moving_fgd = moving * mask_binary
+        else:
+            moving_fgd = moving * ants.threshold_image(moving, "Otsu", 1)
 
-    # Restrict the fixed image's own foreground too -- a real brain mask if the caller has
-    # one (fixed_mask), else Otsu + largest connected component as a fallback -- so Stage
-    # 1's coarse CoM/rotation search isn't biased by variable head/neck/shoulder coverage
-    # or non-brain tracer uptake between the fixed and moving acquisitions -- see docstring.
-    if fixed_mask is not None:
-        fixed_fgd = fixed * ants.threshold_image(fixed_mask, 0.5, 1.5)
-    else:
-        fixed_fgd_mask = ants.threshold_image(fixed, "Otsu", 1).iMath("GetLargestComponent")
-        fixed_fgd = fixed * fixed_fgd_mask
+        if fixed_mask is not None:
+            fixed_fgd = fixed * ants.threshold_image(fixed_mask, 0.5, 1.5)
+        else:
+            fixed_fgd_mask = ants.threshold_image(fixed, "Otsu", 1).iMath("GetLargestComponent")
+            fixed_fgd = fixed * fixed_fgd_mask
 
-    if verbose:
-        print("[robust_cross_modal_rigid] Stage 1: coarse robust initial alignment...")
-    reg_coarse = robust_affine(
-        fixed=fixed_fgd, moving=moving_fgd, mode='auto', dof='rigid', seed=seed,
-        device=device, verbose=verbose, return_warped=False,
-    )
+        if verbose:
+            print("[robust_cross_modal_rigid] Stage 1: coarse robust initial alignment...")
+        reg_coarse = robust_affine(
+            fixed=fixed_fgd, moving=moving_fgd, mode=stage1_mode, dof='rigid', seed=eff_seed,
+            device=device, verbose=verbose, return_warped=False,
+        )
     initial_tx = reg_coarse['fwdtransforms'][0]
 
     if verbose:
-        print("[robust_cross_modal_rigid] Stage 2: fine multi-resolution Mattes MI refinement...")
+        print("[robust_cross_modal_rigid] Stage 2: deterministic PyTorch Mattes MI rigid refinement...")
     # Preserve >= 8 voxels per axis and >= 256 Mattes MI samples at the coarsest shrink level
-    # (no-op on clinical >= 64^3 volumes; prevents 12-sample histogram starvation on small ROIs),
-    # and scope Stage 2's C++ --random-seed deterministically without leaking into caller state.
+    # (no-op on clinical >= 64^3 volumes; prevents histogram starvation on small ROIs).
     max_shrink = max(1, min(int(d) for d in fixed.shape) // 8)
-    eff_shrinks = tuple(min(max(1, int(sf)), max_shrink) for sf in aff_shrink_factors)
-    eff_sigmas = tuple(
-        float(sg) * (sh / max(1, int(orig)))
-        for sg, sh, orig in zip(aff_smoothing_sigmas, eff_shrinks, aff_shrink_factors)
-    )
+    raw_shrinks = tuple(aff_shrink_factors) if hasattr(aff_shrink_factors, '__iter__') else (int(aff_shrink_factors),)
+    if hasattr(aff_iterations, '__iter__'):
+        raw_iters = tuple(aff_iterations)
+    else:
+        raw_iters = (int(aff_iterations),) * len(raw_shrinks)
+    if len(raw_iters) < len(raw_shrinks):
+        raw_iters = raw_iters + (raw_iters[-1],) * (len(raw_shrinks) - len(raw_iters))
+    else:
+        raw_iters = raw_iters[: len(raw_shrinks)]
+    eff_shrinks = tuple(min(max(1, int(sf)), max_shrink) for sf in raw_shrinks)
     coarsest_vox = float(np.prod([max(1, int(d) // max(eff_shrinks)) for d in fixed.shape]))
     eff_sampling_rate = max(float(aff_random_sampling_rate), min(1.0, 256.0 / coarsest_vox))
-    prev_seed = ants.config._random_seed
-    ants.config._random_seed = 42 if seed is None else int(seed)
-    try:
-        reg_fine = ants.registration(
-            fixed=fixed,
-            moving=moving,
-            type_of_transform="Rigid",
-            initial_transform=initial_tx,
-            aff_metric="mattes",
-            aff_sampling=aff_sampling,
-            aff_random_sampling_rate=eff_sampling_rate,
-            aff_iterations=aff_iterations,
-            aff_shrink_factors=eff_shrinks,
-            aff_smoothing_sigmas=eff_sigmas,
-            verbose=verbose,
-        )
-    finally:
-        ants.config._random_seed = prev_seed
-    fwd = reg_fine['fwdtransforms']
-    inv = reg_fine.get('invtransforms', [])
+    fine_sampling = min(eff_sampling_rate, 0.25) if max(int(d) for d in fixed.shape) >= 256 else eff_sampling_rate
 
+    stage2_schedule = []
+    n_stg = len(eff_shrinks)
+    for idx_s, (lvl, it_s) in enumerate(zip(eff_shrinks, raw_iters, strict=True)):
+        is_last = idx_s == (n_stg - 1)
+        if is_last:
+            stage2_schedule.append(
+                dict(
+                    level=int(lvl),
+                    iters=min(max(10, int(it_s)), 35),
+                    dof='rigid',
+                    step=(0.08 * float(lvl), 0.08 * float(lvl), 0.0, 0.0),
+                    optimizer='lbfgs',
+                    select=False,
+                    full_grid=True,
+                    sampling=float(fine_sampling),
+                )
+            )
+        else:
+            stage2_schedule.append(
+                dict(
+                    level=int(lvl),
+                    iters=min(max(15, int(it_s)), 60),
+                    dof='rigid',
+                    step=(0.20 * float(lvl), 0.12 * float(lvl), 0.0, 0.0),
+                    eta_frac=0.05,
+                    select=False,
+                    full_grid=True,
+                    sampling=1.0 if int(lvl) >= 4 else float(eff_sampling_rate),
+                )
+            )
+
+    reg_fine = robust_affine(
+        fixed=fixed,
+        moving=moving,
+        initial_transform=initial_tx,
+        mode='pytorch',
+        dof='rigid',
+        multi_start=False,
+        schedule=stage2_schedule,
+        num_bins=int(aff_sampling),
+        valid_margin_slices=0 if stage1_mode == 'com_only' else 1,
+        seed=eff_seed,
+        device=device,
+        verbose=verbose,
+        return_warped=return_warped,
+    )
+    fwd = reg_fine['fwdtransforms']
+    inv = reg_fine.get('invtransforms', fwd)
+
+    dim = int(fixed.dimension)
     tx_check = ants.read_transform(fwd[0])
-    rot_matrix = np.array(tx_check.parameters)[:9].reshape(3, 3)
+    rot_matrix = np.array(tx_check.parameters)[: dim * dim].reshape(dim, dim)
     rot_det = float(np.linalg.det(rot_matrix))
     if abs(rot_det - 1.0) > 0.01:
         raise RuntimeError(
@@ -3758,7 +3782,11 @@ def robust_cross_modal_rigid(
     return {
         'fwdtransforms': fwd,
         'invtransforms': inv,
+        'whichtoinvert_inv': reg_fine.get('whichtoinvert_inv', [True]),
+        'fwd_chain': reg_fine.get('fwd_chain'),
+        'inv_chain': reg_fine.get('inv_chain'),
         'warpedmovout': reg_fine.get('warpedmovout', None),
         'time': time.time() - t0,
         'determinant': rot_det,
+        'solver': 'pytorch',
     }

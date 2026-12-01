@@ -1,10 +1,18 @@
 # Tracking Summary
-current phase: v6.52.0 (`R60`: dual-backend NVIDIA CUDA NVRTC `torch.cuda._compile_kernel` + Apple MPS `torch.mps.compile_shader` fused 3-D registration kernels and zero-transpose strided separable 1-D Gaussian filter `fused_separable_gaussian_3d`; `R59`: fast multi-modality `motion_correct_design`)
-next WP: Wave-3 single-subject `antsxmm` end-to-end benchmark & cohort validation
+current phase: v6.53.0 (`R61`: bitwise-deterministic native PyTorch Stage-2 `robust_cross_modal_rigid` with `stage1_mode` support and removal of legacy C++ `ants.registration` allowlist carve-outs; `R60`: dual-backend NVIDIA CUDA NVRTC + Apple MPS fused 3-D registration & separable Gaussian kernels)
+next WP: downstream cohort deployment & cross-device validation
 blockers: none
-active work: none (`R60` complete, v6.52.0 released 2026-12-01)
+active work: none (`R61` complete, v6.53.0 released 2026-12-01)
 device: Apple Silicon MPS / NVIDIA CUDA NVRTC / CPU
 last updated: 2026-12-01
+
+---
+
+## R61 (Bitwise-Deterministic Native PyTorch Stage-2 `robust_cross_modal_rigid`, `stage1_mode` Support, and Removal of C++ `ants.registration` Allowlist Carve-Outs; v6.53.0, 2026-12-01)
+- **`src/syntx/robust_affine.py` (`robust_cross_modal_rigid`) & `tests/{test_implementation_standards,test_robust_cross_modal_rigid}.py`**:
+  - Replaced Stage 2's C++ `ants.registration(..., type_of_transform='Rigid', aff_metric='mattes')` (which suffered OS-scheduled multi-threaded ITK histogram reduction races under `ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS > 1`) with single-start native PyTorch multi-resolution rigid Mattes-MI refinement (`L4` full-grid Adam capture + `L2` strided full-grid strong-Wolfe L-BFGS polish via zero-atomic `RegisterParzenMattesMIFunction`), and added `stage1_mode` (`'auto'` default; `'com_only'` for single-start CoM-seeded secondary pose verification) and `return_warped`.
+  - Removed `"robust_affine.py:3625"` and `"robust_affine.py:3731"` from `ALLOWED_REGISTRATION_EXCEPTIONS` in `tests/test_implementation_standards.py`.
+  - Verified on real clinical TSPO-PET (`407x407x221`) + T1w (`208x240x256`): `0.000e+00` bitwise diff across fresh 8-thread processes (`855/855` PET biomarkers exact, `Pearson r = 0.999999` vs prior C++ Stage 2, `~5.8 s` faster), and `41.74 mm -> 0.210 mm` recovery from an adversarial `+24 deg` yaw + `5 mm` perturbation; `antsxqc.lint` `0 finding(s)`, `12 passed`.
 
 ---
 

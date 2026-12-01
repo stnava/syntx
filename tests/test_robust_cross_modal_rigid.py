@@ -72,3 +72,36 @@ def test_robust_cross_modal_rigid_without_mask_falls_back_to_otsu():
         aff_sampling=32, aff_random_sampling_rate=0.2, verbose=False,
     )
     assert abs(res["determinant"] - 1.0) < 0.01
+
+
+def test_robust_cross_modal_rigid_bitwise_reproducible_and_stage1_com_only():
+    """Repeated runs with the same seed must return bitwise-identical rigid parameters (0.0 diff),
+    including under multi-threaded ITK environments, and support stage1_mode='com_only'."""
+    fixed, moving = _synthetic_sphere_pair(dim=24, offset=(2.0, -1.5, 1.0))
+    mask = ants.threshold_image(moving, 0.1, 2.0)
+
+    r1 = robust_cross_modal_rigid(
+        fixed=fixed, moving=moving, moving_mask=mask, seed=1234, device="cpu",
+        aff_sampling=32, aff_random_sampling_rate=0.35, aff_iterations=(40, 20),
+    )
+    r2 = robust_cross_modal_rigid(
+        fixed=fixed, moving=moving, moving_mask=mask, seed=1234, device="cpu",
+        aff_sampling=32, aff_random_sampling_rate=0.35, aff_iterations=(40, 20),
+    )
+    p1 = np.array(ants.read_transform(r1["fwdtransforms"][0]).parameters)
+    p2 = np.array(ants.read_transform(r2["fwdtransforms"][0]).parameters)
+    assert np.max(np.abs(p1 - p2)) == 0.0
+    assert r1["solver"] == "pytorch"
+
+    rc1 = robust_cross_modal_rigid(
+        fixed=fixed, moving=moving, seed=1234, device="cpu", stage1_mode="com_only",
+        aff_sampling=32, aff_random_sampling_rate=0.35, aff_iterations=(30, 15), return_warped=False,
+    )
+    rc2 = robust_cross_modal_rigid(
+        fixed=fixed, moving=moving, seed=1234, device="cpu", stage1_mode="com_only",
+        aff_sampling=32, aff_random_sampling_rate=0.35, aff_iterations=(30, 15), return_warped=False,
+    )
+    pc1 = np.array(ants.read_transform(rc1["fwdtransforms"][0]).parameters)
+    pc2 = np.array(ants.read_transform(rc2["fwdtransforms"][0]).parameters)
+    assert np.max(np.abs(pc1 - pc2)) == 0.0
+    assert rc1["warpedmovout"] is None

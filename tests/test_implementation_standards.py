@@ -40,12 +40,6 @@ ALLOWED_REGISTRATION_EXCEPTIONS: dict[str, str] = {
     "robust_affine.py:3542": (
         "mode='ants_fast' explicit C++ affine backend inside syntx (the registration engine itself)"
     ),
-    "robust_affine.py:3625": (
-        "mode='ants_fast' explicit C++ affine backend inside syntx (the registration engine itself)"
-    ),
-    "robust_affine.py:3731": (
-        "mode='ants_fast' explicit C++ affine backend inside syntx (the registration engine itself)"
-    ),
     "template.py:661": (
         "Template builder C++ fallback backend when explicitly requested via backend='ants'"
     ),
