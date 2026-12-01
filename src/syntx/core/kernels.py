@@ -24,9 +24,52 @@ _logger = logging.getLogger(__name__)
 
 _MSL_LIBRARY_CACHE: dict[str, object] = {}
 _CUDA_KERNEL_CACHE: dict[tuple[str, str], object] = {}
+_CONST_INT4_CACHE: dict[tuple[str, int, int, int, int], torch.Tensor] = {}
+_ZERO_VEC3_CACHE: dict[str, torch.Tensor] = {}
+_GRAM_GATHER_IDX_CACHE: dict[tuple[str, int], torch.Tensor] = {}
 _DISABLE_CUSTOM_KERNELS: bool = os.environ.get("SYNTX_DISABLE_CUSTOM_KERNELS", "0") == "1"
 _CUDA_NVRTC_FAILED: bool = False
 _CUDA_NVRTC_WARNED: bool = False
+
+
+def _cached_int4(dev: torch.device, a: int, b: int, c: int, d: int) -> torch.Tensor:
+    key = (str(dev), int(a), int(b), int(c), int(d))
+    t = _CONST_INT4_CACHE.get(key)
+    if t is not None:
+        return t
+    if len(_CONST_INT4_CACHE) >= 256:
+        _CONST_INT4_CACHE.clear()
+    t = torch.tensor([int(a), int(b), int(c), int(d)], device=dev, dtype=torch.int32)
+    _CONST_INT4_CACHE[key] = t
+    return t
+
+
+def _cached_zero_vec3(dev: torch.device) -> torch.Tensor:
+    key = str(dev)
+    t = _ZERO_VEC3_CACHE.get(key)
+    if t is not None:
+        return t
+    t = torch.zeros((3,), device=dev, dtype=torch.float32)
+    _ZERO_VEC3_CACHE[key] = t
+    return t
+
+
+def _get_gram_gather_idx(dev: torch.device, n_cols: int) -> torch.Tensor:
+    key = (str(dev), int(n_cols))
+    t = _GRAM_GATHER_IDX_CACHE.get(key)
+    if t is not None:
+        return t
+    idx_mat = [[0] * n_cols for _ in range(n_cols)]
+    k = 0
+    for i in range(n_cols):
+        for j in range(i, n_cols):
+            idx_mat[i][j] = 5 + k
+            idx_mat[j][i] = 5 + k
+            k += 1
+    flat = [idx_mat[i][j] for i in range(n_cols) for j in range(n_cols)]
+    t = torch.tensor(flat, device=dev, dtype=torch.long)
+    _GRAM_GATHER_IDX_CACHE[key] = t
+    return t
 
 
 def _custom_kernels_disabled() -> bool:
@@ -236,6 +279,104 @@ kernel void physical_jac_det_3d(
                  - f01 * (f10 * f22 - f12 * f20)
                  + f02 * (f10 * f21 - f11 * f20);
 }
+
+kernel void dual_fd_jac_min_3d(
+    device const float* u [[buffer(0)]],
+    device float* det_out [[buffer(1)]],
+    constant int4& dims [[buffer(2)]],
+    constant float4& steps_s [[buffer(3)]],
+    constant float* d_rev_t [[buffer(4)]],
+    constant int4& flags [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    // dims = (nx, ny, nz, nb), steps_s = (hz, hy, hx, s_D), flags.x = include_4th
+    int ix = int(gid.x);
+    int iy = int(gid.y);
+    int iz_b = int(gid.z);
+    int nx = dims.x, ny = dims.y, nz = dims.z, nb = dims.w;
+    if (ix >= nx || iy >= ny || iz_b >= nz * nb) return;
+
+    int b = iz_b / nz;
+    int iz = iz_b % nz;
+    long plane = long(ny) * long(nx);
+    long vol = long(nz) * plane;
+    device const float* ub = u + long(b) * vol * 3;
+    long out_idx = long(b) * vol + long(iz) * plane + long(iy) * nx + ix;
+
+    float hz = steps_s.x, hy = steps_s.y, hx = steps_s.z, s_d = steps_s.w;
+    int inc4 = flags.x;
+
+    int zm1 = max(iz - 1, 0), zp1 = min(iz + 1, nz - 1);
+    int ym1 = max(iy - 1, 0), yp1 = min(iy + 1, ny - 1);
+    int xm1 = max(ix - 1, 0), xp1 = min(ix + 1, nx - 1);
+
+    float inv_sz2 = (nz > 1) ? (1.0f / max(float(zp1 - zm1) * hz, 1e-12f)) : 0.0f;
+    float inv_sy2 = (ny > 1) ? (1.0f / max(float(yp1 - ym1) * hy, 1e-12f)) : 0.0f;
+    float inv_sx2 = (nx > 1) ? (1.0f / max(float(xp1 - xm1) * hx, 1e-12f)) : 0.0f;
+
+    device const float* p_zm1 = ub + (long(zm1) * plane + long(iy) * nx + ix) * 3;
+    device const float* p_zp1 = ub + (long(zp1) * plane + long(iy) * nx + ix) * 3;
+    device const float* p_ym1 = ub + (long(iz) * plane + long(ym1) * nx + ix) * 3;
+    device const float* p_yp1 = ub + (long(iz) * plane + long(yp1) * nx + ix) * 3;
+    device const float* p_xm1 = ub + (long(iz) * plane + long(iy) * nx + xm1) * 3;
+    device const float* p_xp1 = ub + (long(iz) * plane + long(iy) * nx + xp1) * 3;
+
+    float r00 = d_rev_t[0] + (p_zp1[0] - p_zm1[0]) * inv_sz2;
+    float r01 = d_rev_t[1] + (p_zp1[1] - p_zm1[1]) * inv_sz2;
+    float r02 = d_rev_t[2] + (p_zp1[2] - p_zm1[2]) * inv_sz2;
+
+    float r10 = d_rev_t[3] + (p_yp1[0] - p_ym1[0]) * inv_sy2;
+    float r11 = d_rev_t[4] + (p_yp1[1] - p_ym1[1]) * inv_sy2;
+    float r12 = d_rev_t[5] + (p_yp1[2] - p_ym1[2]) * inv_sy2;
+
+    float r20 = d_rev_t[6] + (p_xp1[0] - p_xm1[0]) * inv_sx2;
+    float r21 = d_rev_t[7] + (p_xp1[1] - p_xm1[1]) * inv_sx2;
+    float r22 = d_rev_t[8] + (p_xp1[2] - p_xm1[2]) * inv_sx2;
+
+    float cx2 = r11 * r22 - r12 * r21;
+    float cy2 = r12 * r20 - r10 * r22;
+    float cz2 = r10 * r21 - r11 * r20;
+    float det2 = s_d * (r00 * cx2 + r01 * cy2 + r02 * cz2);
+
+    if (!inc4) {
+        det_out[out_idx] = det2;
+        return;
+    }
+
+    int zm2 = max(iz - 2, 0), zp2 = min(iz + 2, nz - 1);
+    int ym2 = max(iy - 2, 0), yp2 = min(iy + 2, ny - 1);
+    int xm2 = max(ix - 2, 0), xp2 = min(ix + 2, nx - 1);
+
+    float inv_12hz = (nz > 1) ? (1.0f / max(12.0f * hz, 1e-12f)) : 0.0f;
+    float inv_12hy = (ny > 1) ? (1.0f / max(12.0f * hy, 1e-12f)) : 0.0f;
+    float inv_12hx = (nx > 1) ? (1.0f / max(12.0f * hx, 1e-12f)) : 0.0f;
+
+    device const float* p_zm2 = ub + (long(zm2) * plane + long(iy) * nx + ix) * 3;
+    device const float* p_zp2 = ub + (long(zp2) * plane + long(iy) * nx + ix) * 3;
+    device const float* p_ym2 = ub + (long(iz) * plane + long(ym2) * nx + ix) * 3;
+    device const float* p_yp2 = ub + (long(iz) * plane + long(yp2) * nx + ix) * 3;
+    device const float* p_xm2 = ub + (long(iz) * plane + long(iy) * nx + xm2) * 3;
+    device const float* p_xp2 = ub + (long(iz) * plane + long(iy) * nx + xp2) * 3;
+
+    float q00 = d_rev_t[0] + (p_zm2[0] - 8.0f * p_zm1[0] + 8.0f * p_zp1[0] - p_zp2[0]) * inv_12hz;
+    float q01 = d_rev_t[1] + (p_zm2[1] - 8.0f * p_zm1[1] + 8.0f * p_zp1[1] - p_zp2[1]) * inv_12hz;
+    float q02 = d_rev_t[2] + (p_zm2[2] - 8.0f * p_zm1[2] + 8.0f * p_zp1[2] - p_zp2[2]) * inv_12hz;
+
+    float q10 = d_rev_t[3] + (p_ym2[0] - 8.0f * p_ym1[0] + 8.0f * p_yp1[0] - p_yp2[0]) * inv_12hy;
+    float q11 = d_rev_t[4] + (p_ym2[1] - 8.0f * p_ym1[1] + 8.0f * p_yp1[1] - p_yp2[1]) * inv_12hy;
+    float q12 = d_rev_t[5] + (p_ym2[2] - 8.0f * p_ym1[2] + 8.0f * p_yp1[2] - p_yp2[2]) * inv_12hy;
+
+    float q20 = d_rev_t[6] + (p_xm2[0] - 8.0f * p_xm1[0] + 8.0f * p_xp1[0] - p_xp2[0]) * inv_12hx;
+    float q21 = d_rev_t[7] + (p_xm2[1] - 8.0f * p_xm1[1] + 8.0f * p_xp1[1] - p_xp2[1]) * inv_12hx;
+    float q22 = d_rev_t[8] + (p_xm2[2] - 8.0f * p_xm1[2] + 8.0f * p_xp1[2] - p_xp2[2]) * inv_12hx;
+
+    float cx4 = q11 * q22 - q12 * q21;
+    float cy4 = q12 * q20 - q10 * q22;
+    float cz4 = q10 * q21 - q11 * q20;
+    float det4 = s_d * (q00 * cx4 + q01 * cy4 + q02 * cz4);
+
+    det_out[out_idx] = min(det2, det4);
+}
 """
 
 
@@ -354,6 +495,122 @@ extern "C" __global__ void physical_jac_det_3d(
         }
     }
 }
+
+extern "C" __global__ void dual_fd_jac_min_3d(
+    const float* __restrict__ u,
+    float* __restrict__ det_out,
+    const float* __restrict__ d_rev_t,
+    int nx,
+    int ny,
+    int nz,
+    int nb,
+    int inc4,
+    double hz_d,
+    double hy_d,
+    double hx_d,
+    double s_d_d
+) {
+    int ix = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ix >= nx) return;
+
+    const float hz = (float)hz_d;
+    const float hy = (float)hy_d;
+    const float hx = (float)hx_d;
+    const float s_d = (float)s_d_d;
+    const float d00 = d_rev_t[0], d01 = d_rev_t[1], d02 = d_rev_t[2];
+    const float d10 = d_rev_t[3], d11 = d_rev_t[4], d12 = d_rev_t[5];
+    const float d20 = d_rev_t[6], d21 = d_rev_t[7], d22 = d_rev_t[8];
+
+    const long long plane = (long long)ny * (long long)nx;
+    const long long vol = (long long)nz * plane;
+    const int nz_total = nz * nb;
+
+    int xm1 = ix - 1 > 0 ? ix - 1 : 0;
+    int xp1 = ix + 1 < nx - 1 ? ix + 1 : nx - 1;
+    int xm2 = ix - 2 > 0 ? ix - 2 : 0;
+    int xp2 = ix + 2 < nx - 1 ? ix + 2 : nx - 1;
+    float inv_sx2 = (nx > 1) ? (1.0f / fmaxf((float)(xp1 - xm1) * hx, 1e-12f)) : 0.0f;
+    float inv_12hx = (nx > 1) ? (1.0f / fmaxf(12.0f * hx, 1e-12f)) : 0.0f;
+
+    for (int iy = blockIdx.y * blockDim.y + threadIdx.y; iy < ny; iy += gridDim.y * blockDim.y) {
+        int ym1 = iy - 1 > 0 ? iy - 1 : 0;
+        int yp1 = iy + 1 < ny - 1 ? iy + 1 : ny - 1;
+        int ym2 = iy - 2 > 0 ? iy - 2 : 0;
+        int yp2 = iy + 2 < ny - 1 ? iy + 2 : ny - 1;
+        float inv_sy2 = (ny > 1) ? (1.0f / fmaxf((float)(yp1 - ym1) * hy, 1e-12f)) : 0.0f;
+        float inv_12hy = (ny > 1) ? (1.0f / fmaxf(12.0f * hy, 1e-12f)) : 0.0f;
+
+        for (int iz_b = blockIdx.z * blockDim.z + threadIdx.z; iz_b < nz_total; iz_b += gridDim.z * blockDim.z) {
+            int b = iz_b / nz;
+            int iz = iz_b - b * nz;
+            int zm1 = iz - 1 > 0 ? iz - 1 : 0;
+            int zp1 = iz + 1 < nz - 1 ? iz + 1 : nz - 1;
+            float inv_sz2 = (nz > 1) ? (1.0f / fmaxf((float)(zp1 - zm1) * hz, 1e-12f)) : 0.0f;
+
+            const float* ub = u + (long long)b * vol * 3LL;
+            long long out_idx = (long long)b * vol + (long long)iz * plane + (long long)iy * nx + ix;
+
+            const float* p_zm1 = ub + ((long long)zm1 * plane + (long long)iy * nx + ix) * 3LL;
+            const float* p_zp1 = ub + ((long long)zp1 * plane + (long long)iy * nx + ix) * 3LL;
+            const float* p_ym1 = ub + ((long long)iz * plane + (long long)ym1 * nx + ix) * 3LL;
+            const float* p_yp1 = ub + ((long long)iz * plane + (long long)yp1 * nx + ix) * 3LL;
+            const float* p_xm1 = ub + ((long long)iz * plane + (long long)iy * nx + xm1) * 3LL;
+            const float* p_xp1 = ub + ((long long)iz * plane + (long long)iy * nx + xp1) * 3LL;
+
+            float r00 = d00 + (p_zp1[0] - p_zm1[0]) * inv_sz2;
+            float r01 = d01 + (p_zp1[1] - p_zm1[1]) * inv_sz2;
+            float r02 = d02 + (p_zp1[2] - p_zm1[2]) * inv_sz2;
+
+            float r10 = d10 + (p_yp1[0] - p_ym1[0]) * inv_sy2;
+            float r11 = d11 + (p_yp1[1] - p_ym1[1]) * inv_sy2;
+            float r12 = d12 + (p_yp1[2] - p_ym1[2]) * inv_sy2;
+
+            float r20 = d20 + (p_xp1[0] - p_xm1[0]) * inv_sx2;
+            float r21 = d21 + (p_xp1[1] - p_xm1[1]) * inv_sx2;
+            float r22 = d22 + (p_xp1[2] - p_xm1[2]) * inv_sx2;
+
+            float cx2 = r11 * r22 - r12 * r21;
+            float cy2 = r12 * r20 - r10 * r22;
+            float cz2 = r10 * r21 - r11 * r20;
+            float det2 = s_d * (r00 * cx2 + r01 * cy2 + r02 * cz2);
+
+            if (!inc4) {
+                det_out[out_idx] = det2;
+                continue;
+            }
+
+            int zm2 = iz - 2 > 0 ? iz - 2 : 0;
+            int zp2 = iz + 2 < nz - 1 ? iz + 2 : nz - 1;
+            float inv_12hz = (nz > 1) ? (1.0f / fmaxf(12.0f * hz, 1e-12f)) : 0.0f;
+
+            const float* p_zm2 = ub + ((long long)zm2 * plane + (long long)iy * nx + ix) * 3LL;
+            const float* p_zp2 = ub + ((long long)zp2 * plane + (long long)iy * nx + ix) * 3LL;
+            const float* p_ym2 = ub + ((long long)iz * plane + (long long)ym2 * nx + ix) * 3LL;
+            const float* p_yp2 = ub + ((long long)iz * plane + (long long)yp2 * nx + ix) * 3LL;
+            const float* p_xm2 = ub + ((long long)iz * plane + (long long)iy * nx + xm2) * 3LL;
+            const float* p_xp2 = ub + ((long long)iz * plane + (long long)iy * nx + xp2) * 3LL;
+
+            float q00 = d00 + (p_zm2[0] - 8.0f * p_zm1[0] + 8.0f * p_zp1[0] - p_zp2[0]) * inv_12hz;
+            float q01 = d01 + (p_zm2[1] - 8.0f * p_zm1[1] + 8.0f * p_zp1[1] - p_zp2[1]) * inv_12hz;
+            float q02 = d02 + (p_zm2[2] - 8.0f * p_zm1[2] + 8.0f * p_zp1[2] - p_zp2[2]) * inv_12hz;
+
+            float q10 = d10 + (p_ym2[0] - 8.0f * p_ym1[0] + 8.0f * p_yp1[0] - p_yp2[0]) * inv_12hy;
+            float q11 = d11 + (p_ym2[1] - 8.0f * p_ym1[1] + 8.0f * p_yp1[1] - p_yp2[1]) * inv_12hy;
+            float q12 = d12 + (p_ym2[2] - 8.0f * p_ym1[2] + 8.0f * p_yp1[2] - p_yp2[2]) * inv_12hy;
+
+            float q20 = d20 + (p_xm2[0] - 8.0f * p_xm1[0] + 8.0f * p_xp1[0] - p_xp2[0]) * inv_12hx;
+            float q21 = d21 + (p_xm2[1] - 8.0f * p_xm1[1] + 8.0f * p_xp1[1] - p_xp2[1]) * inv_12hx;
+            float q22 = d22 + (p_xm2[2] - 8.0f * p_xm1[2] + 8.0f * p_xp1[2] - p_xp2[2]) * inv_12hx;
+
+            float cx4 = q11 * q22 - q12 * q21;
+            float cy4 = q12 * q20 - q10 * q22;
+            float cz4 = q10 * q21 - q11 * q20;
+            float det4 = s_d * (q00 * cx4 + q01 * cy4 + q02 * cz4);
+
+            det_out[out_idx] = fminf(det2, det4);
+        }
+    }
+}
 """
 
 
@@ -393,7 +650,7 @@ def fused_jacobian_det_3d(
         d_mat = d_rev_inv.to(device=dev, dtype=torch.float32).reshape(3, 3).contiguous()
 
     if use_mps:
-        dims_t = torch.tensor([nx, ny, nz, b], device=dev, dtype=torch.int32)
+        dims_t = _cached_int4(dev, nx, ny, nz, b)
         steps_t = torch.tensor(
             [float(steps_zyx[0]), float(steps_zyx[1]), float(steps_zyx[2]), 0.0],
             device=dev,
@@ -425,6 +682,81 @@ def fused_jacobian_det_3d(
             float(steps_zyx[0]),
             float(steps_zyx[1]),
             float(steps_zyx[2]),
+        ],
+    )
+    return out
+
+
+def fused_dual_fd_jacobian_min_3d(
+    u_fd: torch.Tensor,
+    steps_zyx: Sequence[float],
+    d_rev_t: torch.Tensor,
+    s_d: float,
+    include_4th: bool = True,
+) -> Optional[torch.Tensor]:
+    """Single-pass fused 2nd + 4th order physical Jacobian minimum ``min(det2, det4)`` on MPS & CUDA NVRTC.
+
+    Eliminates ~30 full-volume ``index_select`` + arithmetic temporaries (~4.5 GiB DRAM traffic per call
+    at ``192x256x256``) in ``enforce_digital_diffeomorphism_nd``. Returns ``None`` when autograd is active.
+    """
+    if (
+        u_fd.ndim != 5
+        or u_fd.shape[-1] != 3
+        or u_fd.dtype != torch.float32
+        or (u_fd.requires_grad and torch.is_grad_enabled())
+    ):
+        return None
+
+    use_mps = has_mps_shader_backend(u_fd.device)
+    use_cuda = (not use_mps) and has_cuda_nvrtc_backend(u_fd.device)
+    if not (use_mps or use_cuda):
+        return None
+
+    b, nz, ny, nx, _ = u_fd.shape
+    if b * nz * ny * nx == 0:
+        return None
+
+    u_c = u_fd if u_fd.is_contiguous() else u_fd.contiguous()
+    dev = u_c.device
+    d_mat = d_rev_t.to(device=dev, dtype=torch.float32).reshape(3, 3).contiguous()
+    inc4 = 1 if include_4th else 0
+
+    if use_mps:
+        dims_t = _cached_int4(dev, nx, ny, nz, b)
+        flags_t = _cached_int4(dev, inc4, 0, 0, 0)
+        steps_s = torch.tensor(
+            [float(steps_zyx[0]), float(steps_zyx[1]), float(steps_zyx[2]), float(s_d)],
+            device=dev,
+            dtype=torch.float32,
+        )
+        out = torch.empty((b, nz, ny, nx), device=dev, dtype=torch.float32)
+        lib = _get_msl_lib("jacobian_3d", _MSL_JACOBIAN_3D)
+        lib.dual_fd_jac_min_3d(u_c, out, dims_t, steps_s, d_mat, flags_t, threads=(nx, ny, nz * b))
+        return out
+
+    fn = _get_cuda_kernel("jacobian_3d", _CUDA_JACOBIAN_3D, "dual_fd_jac_min_3d", dev)
+    if fn is None:
+        return None
+    out = torch.empty((b, nz, ny, nx), device=dev, dtype=torch.float32)
+    gx = _ceil_div(nx, 8)
+    gy = min(_ceil_div(ny, 8), 65535)
+    gz = min(_ceil_div(nz * b, 4), 65535)
+    fn(
+        grid=(gx, gy, gz),
+        block=(8, 8, 4),
+        args=[
+            u_c,
+            out,
+            d_mat,
+            int(nx),
+            int(ny),
+            int(nz),
+            int(b),
+            int(inc4),
+            float(steps_zyx[0]),
+            float(steps_zyx[1]),
+            float(steps_zyx[2]),
+            float(s_d),
         ],
     )
     return out
@@ -761,6 +1093,52 @@ kernel void affine_trilinear_warp_and_grad_3d(
         out_dwarp[out_idx * 3 + 1] = in_cy ? (dgx * mp[1] + dgy * mp[4] + dgz * mp[7]) : 0.0f;
         out_dwarp[out_idx * 3 + 2] = in_cz ? (dgx * mp[2] + dgy * mp[5] + dgz * mp[8]) : 0.0f;
     }
+}
+
+kernel void vec3_affine_3d(
+    device const float* x [[buffer(0)]],
+    device const float* base [[buffer(1)]],
+    constant float* m_mat [[buffer(2)]],
+    constant float* bias [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant int4& dims [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    // dims = (n_vox, b_sz, flags, 0), flags: bit0=has_base, bit1=base_bcast, bit2=has_bias
+    int vox = int(gid.x);
+    int b = int(gid.y);
+    int n_vox = dims.x;
+    int b_sz = dims.y;
+    if (vox >= n_vox || b >= b_sz) return;
+
+    int flags = dims.z;
+    int has_base = flags & 1;
+    int base_bcast = (flags >> 1) & 1;
+    int has_bias = (flags >> 2) & 1;
+
+    long idx = (long(b) * n_vox + vox) * 3;
+    float px = x[idx + 0];
+    float py = x[idx + 1];
+    float pz = x[idx + 2];
+    if (has_base) {
+        long b_idx = (base_bcast ? long(vox) : (long(b) * n_vox + vox)) * 3;
+        px += base[b_idx + 0];
+        py += base[b_idx + 1];
+        pz += base[b_idx + 2];
+    }
+
+    float ox = fma(pz, m_mat[6], fma(py, m_mat[3], px * m_mat[0]));
+    float oy = fma(pz, m_mat[7], fma(py, m_mat[4], px * m_mat[1]));
+    float oz = fma(pz, m_mat[8], fma(py, m_mat[5], px * m_mat[2]));
+    if (has_bias) {
+#pragma clang fp contract(off)
+        ox = ox + bias[0];
+        oy = oy + bias[1];
+        oz = oz + bias[2];
+    }
+    out[idx + 0] = ox;
+    out[idx + 1] = oy;
+    out[idx + 2] = oz;
 }
 """
 
@@ -1129,7 +1507,162 @@ extern "C" __global__ void affine_trilinear_warp_and_grad_3d(
         }
     }
 }
+
+extern "C" __global__ void vec3_affine_3d(
+    const float* __restrict__ x,
+    const float* __restrict__ base,
+    const float* __restrict__ m_mat,
+    const float* __restrict__ bias,
+    float* __restrict__ out,
+    int n_vox,
+    int b_sz,
+    int flags
+) {
+    int has_base = flags & 1;
+    int base_bcast = (flags >> 1) & 1;
+    int has_bias = (flags >> 2) & 1;
+
+    const float m00 = m_mat[0], m01 = m_mat[1], m02 = m_mat[2];
+    const float m10 = m_mat[3], m11 = m_mat[4], m12 = m_mat[5];
+    const float m20 = m_mat[6], m21 = m_mat[7], m22 = m_mat[8];
+    const float b0 = has_bias ? bias[0] : 0.0f;
+    const float b1 = has_bias ? bias[1] : 0.0f;
+    const float b2 = has_bias ? bias[2] : 0.0f;
+
+    for (int b = blockIdx.y * blockDim.y + threadIdx.y; b < b_sz; b += gridDim.y * blockDim.y) {
+        for (int vox = blockIdx.x * blockDim.x + threadIdx.x; vox < n_vox; vox += gridDim.x * blockDim.x) {
+            long long idx = ((long long)b * n_vox + vox) * 3LL;
+            float px = x[idx + 0];
+            float py = x[idx + 1];
+            float pz = x[idx + 2];
+            if (has_base) {
+                long long b_idx = (base_bcast ? (long long)vox : ((long long)b * n_vox + vox)) * 3LL;
+                px += base[b_idx + 0];
+                py += base[b_idx + 1];
+                pz += base[b_idx + 2];
+            }
+            float ox = fmaf(pz, m20, fmaf(py, m10, px * m00));
+            float oy = fmaf(pz, m21, fmaf(py, m11, px * m01));
+            float oz = fmaf(pz, m22, fmaf(py, m12, px * m02));
+            if (has_bias) {
+#ifdef __CUDACC__
+                ox = __fadd_rn(ox, b0);
+                oy = __fadd_rn(oy, b1);
+                oz = __fadd_rn(oz, b2);
+#else
+#pragma clang fp contract(off)
+                ox = ox + b0;
+                oy = oy + b1;
+                oz = oz + b2;
+#endif
+            }
+            out[idx + 0] = ox;
+            out[idx + 1] = oy;
+            out[idx + 2] = oz;
+        }
+    }
+}
 """
+
+
+def fused_vec3_affine_3d(
+    x: torch.Tensor,
+    m_mat: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+    add_base: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Fused single-pass ``((add_base + x) @ m_mat + bias)`` for ``(..., 3)`` ``float32`` fields on MPS & CUDA NVRTC.
+
+    Replaces ``MPSMatrixMultiplication`` / ``cuBLAS`` ``(N, 3) @ (3, 3)`` GEMM + separate ``+`` kernels
+    (~37.0 ms -> ~1.2 ms at ``(2, 192, 256, 256, 3)`` on Apple MPS; 3 -> 1 HBM round-trips on CUDA,
+    with ``0.0`` bitwise ``float32`` difference). Supports ``add_base.shape[0] == 1`` broadcast over
+    ``x.shape[0] = B``. Returns ``None`` when autograd is active or inputs are not on a fast path.
+    """
+    if (
+        x.ndim < 2
+        or x.shape[-1] != 3
+        or x.dtype != torch.float32
+        or m_mat.shape != (3, 3)
+        or m_mat.dtype != torch.float32
+    ):
+        return None
+    if torch.is_grad_enabled() and (
+        x.requires_grad
+        or m_mat.requires_grad
+        or (bias is not None and bias.requires_grad)
+        or (add_base is not None and add_base.requires_grad)
+    ):
+        return None
+
+    use_mps = has_mps_shader_backend(x.device)
+    use_cuda = (not use_mps) and has_cuda_nvrtc_backend(x.device)
+    if not (use_mps or use_cuda):
+        return None
+
+    n_total_vec = x.numel() // 3
+    if n_total_vec == 0:
+        return None
+
+    has_base = add_base is not None
+    base_bcast = 0
+    if has_base:
+        assert add_base is not None
+        if add_base.dtype != torch.float32 or add_base.shape[-1] != 3:
+            return None
+        if add_base.shape == x.shape:
+            b_sz = 1
+            n_vox = n_total_vec
+            base_bcast = 0
+        elif (
+            x.ndim >= 3
+            and add_base.ndim == x.ndim
+            and add_base.shape[0] == 1
+            and add_base.shape[1:] == x.shape[1:]
+        ):
+            b_sz = int(x.shape[0])
+            n_vox = n_total_vec // b_sz
+            base_bcast = 1
+        else:
+            return None
+    else:
+        b_sz = 1
+        n_vox = n_total_vec
+
+    dev = x.device
+    x_c = x if x.is_contiguous() else x.contiguous()
+    base_c = (add_base if add_base.is_contiguous() else add_base.contiguous()) if has_base else x_c
+    m_c = m_mat if (m_mat.device == dev and m_mat.is_contiguous()) else m_mat.to(device=dev, dtype=torch.float32).contiguous()
+    has_bias = bias is not None
+    if has_bias:
+        assert bias is not None
+        if bias.dtype != torch.float32 or bias.numel() != 3:
+            return None
+        b_v = bias.reshape(3)
+        bias_c = b_v if (b_v.device == dev and b_v.is_contiguous()) else b_v.to(device=dev, dtype=torch.float32).contiguous()
+    else:
+        bias_c = _cached_zero_vec3(dev)
+
+    flags = (1 if has_base else 0) | (base_bcast << 1) | ((1 if has_bias else 0) << 2)
+
+    if use_mps:
+        out = torch.empty_like(x_c)
+        dims_t = _cached_int4(dev, n_vox, b_sz, flags, 0)
+        lib = _get_msl_lib("lncc_3d", _MSL_LNCC_3D)
+        lib.vec3_affine_3d(x_c, base_c, m_c, bias_c, out, dims_t, threads=(n_vox, b_sz, 1))
+        return out
+
+    fn = _get_cuda_kernel("lncc_3d", _CUDA_LNCC_3D, "vec3_affine_3d", dev)
+    if fn is None:
+        return None
+    out = torch.empty_like(x_c)
+    gx = min(_ceil_div(n_vox, 256), 1_048_576)
+    gy = min(int(b_sz), 65535)
+    fn(
+        grid=(gx, gy, 1),
+        block=(256, 1, 1),
+        args=[x_c, base_c, m_c, bias_c, out, int(n_vox), int(b_sz), int(flags)],
+    )
+    return out
 
 
 def fused_box_mean_3d(
@@ -1156,8 +1689,8 @@ def fused_box_mean_3d(
                 dev = x_c.device
                 pad = window_size // 2
                 inc = 1 if count_include_pad else 0
-                p_xy = torch.tensor([nx, ny, n_planes, pad | (inc << 8)], device=dev, dtype=torch.int32)
-                p_z = torch.tensor([nx, ny, nz, pad | (inc << 8) | (n_bc << 9)], device=dev, dtype=torch.int32)
+                p_xy = _cached_int4(dev, nx, ny, n_planes, pad | (inc << 8))
+                p_z = _cached_int4(dev, nx, ny, nz, pad | (inc << 8) | (n_bc << 9))
                 buf1 = torch.empty_like(x_c)
                 buf2 = torch.empty_like(x_c)
                 lib = _get_msl_lib("lncc_3d", _MSL_LNCC_3D)
@@ -1251,9 +1784,9 @@ def fused_trilinear_warp_and_grad_3d(
             dev = img_c.device
             out_val = torch.empty((b, 1, noz, noy, nox), device=dev, dtype=torch.float32)
             out_dgrid = torch.empty((b, noz, noy, nox, 3), device=dev, dtype=torch.float32)
-            dims_t = torch.tensor([nox, noy, noz, b], device=dev, dtype=torch.int32)
+            dims_t = _cached_int4(dev, nox, noy, noz, b)
             flags = (1 if padding_mode == "border" else 0) | ((1 if (b_img == 1 and b > 1) else 0) << 1)
-            cfg_t = torch.tensor([nix, niy, niz, flags], device=dev, dtype=torch.int32)
+            cfg_t = _cached_int4(dev, nix, niy, niz, flags)
             lib = _get_msl_lib("lncc_3d", _MSL_LNCC_3D)
             lib.trilinear_warp_and_grad_3d(img_c, grid_c, out_val, out_dgrid, dims_t, cfg_t, threads=(nox, noy, noz * b))
             return out_val, out_dgrid
@@ -1348,8 +1881,8 @@ def affine_trilinear_warp_and_grad_3d(
         if use_mps:
             moved = torch.empty((b_sz, 1, noz, noy, nox), device=dev, dtype=torch.float32)
             d_moved_dwarp = torch.empty((b_sz, noz, noy, nox, 3), device=dev, dtype=torch.float32)
-            dims_t = torch.tensor([nox, noy, noz, b_sz], device=dev, dtype=torch.int32)
-            cfg_t = torch.tensor([nix, niy, niz, flags], device=dev, dtype=torch.int32)
+            dims_t = _cached_int4(dev, nox, noy, noz, b_sz)
+            cfg_t = _cached_int4(dev, nix, niy, niz, flags)
             lib = _get_msl_lib("lncc_3d", _MSL_LNCC_3D)
             lib.affine_trilinear_warp_and_grad_3d(
                 img_c, id_c, warp_c, m_b, t_b, moved, d_moved_dwarp, dims_t, cfg_t, threads=(nox, noy, noz * b_sz)
@@ -3246,32 +3779,34 @@ kernel void anderson_gram_blocks_m5(
     device const float* r4 [[buffer(5)]],
     device float* out_blocks [[buffer(6)]],
     constant int4& dims [[buffer(7)]],
-    uint2 gid [[thread_position_in_grid]]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
 ) {
+    // Coalesced 256-thread (8 SIMD groups of 32) block reduction:
     // dims = (n_elem_per_b, b_sz, n_cols, block_sz), n_cols <= 5
     // out_blocks: (b_sz, n_blocks, 20) where first 5 are rhs[i] = <d_i, r_new>,
     // next 15 are upper-triangle gram[i, j] (i <= j) for i,j in [0, n_cols).
+    threadgroup float smem[8 * 20];
+
     int n_elem = dims.x;
     int b_sz = dims.y;
     int n_cols = dims.z;
     int block_sz = dims.w;
     int n_blocks = (n_elem + block_sz - 1) / block_sz;
-    int blk = int(gid.x);
-    int b = int(gid.y);
+    int blk = int(tgid.x);
+    int b = int(tgid.y);
     if (blk >= n_blocks || b >= b_sz) return;
 
     long base = long(b) * n_elem;
     int start = blk * block_sz;
     int end = min(start + block_sz, n_elem);
 
-    float rhs_acc[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    float g_acc[15] = {
-        0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 0.0f, 0.0f, 0.0f
-    };
+    float acc[20];
+    for (int c = 0; c < 20; ++c) acc[c] = 0.0f;
 
-    for (int idx = start; idx < end; ++idx) {
+    for (int idx = start + int(tid); idx < end; idx += 256) {
         long p = base + idx;
         float rn = r_new[p];
         float d[5];
@@ -3281,19 +3816,33 @@ kernel void anderson_gram_blocks_m5(
         if (n_cols > 3) d[3] = rn - r3[p];
         if (n_cols > 4) d[4] = rn - r4[p];
 
-        int k = 0;
+        int k = 5;
         for (int i = 0; i < n_cols; ++i) {
             float di = d[i];
-            rhs_acc[i] += di * rn;
+            acc[i] += di * rn;
             for (int j = i; j < n_cols; ++j) {
-                g_acc[k++] += di * d[j];
+                acc[k++] += di * d[j];
             }
         }
     }
 
-    device float* dst = out_blocks + (long(b) * n_blocks + blk) * 20;
-    for (int i = 0; i < 5; ++i) dst[i] = rhs_acc[i];
-    for (int k = 0; k < 15; ++k) dst[5 + k] = g_acc[k];
+    for (int c = 0; c < 20; ++c) {
+        acc[c] = simd_sum(acc[c]);
+    }
+    if (simd_lane == 0 && simd_id < 8) {
+        for (int c = 0; c < 20; ++c) {
+            smem[simd_id * 20 + c] = acc[c];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 20) {
+        float s = 0.0f;
+        for (int sg = 0; sg < 8; ++sg) {
+            s += smem[sg * 20 + tid];
+        }
+        out_blocks[(long(b) * n_blocks + blk) * 20 + tid] = s;
+    }
 }
 
 kernel void anderson_lincomb_m5(
@@ -3335,6 +3884,46 @@ kernel void anderson_lincomb_m5(
     if (n_cols > 4) v -= gam[4] * (gnrn - g4[p] - r4[p]);
     out_v[p] = v;
 }
+
+kernel void anderson_lincomb_vec4_m5(
+    device const float4* g_new [[buffer(0)]],
+    device const float4* r_new [[buffer(1)]],
+    device const float4* g0 [[buffer(2)]],
+    device const float4* g1 [[buffer(3)]],
+    device const float4* g2 [[buffer(4)]],
+    device const float4* g3 [[buffer(5)]],
+    device const float4* g4 [[buffer(6)]],
+    device const float4* r0 [[buffer(7)]],
+    device const float4* r1 [[buffer(8)]],
+    device const float4* r2 [[buffer(9)]],
+    device const float4* r3 [[buffer(10)]],
+    device const float4* r4 [[buffer(11)]],
+    device const float* gamma [[buffer(12)]],
+    device float4* out_v [[buffer(13)]],
+    constant int4& dims [[buffer(14)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    // dims = (n_vec4_per_b, b_sz, n_cols, 0), gamma: (b_sz, n_cols)
+    int idx4 = int(gid.x);
+    int b = int(gid.y);
+    int n_vec4 = dims.x;
+    int b_sz = dims.y;
+    int n_cols = dims.z;
+    if (idx4 >= n_vec4 || b >= b_sz) return;
+
+    long p = long(b) * n_vec4 + idx4;
+    device const float* gam = gamma + long(b) * n_cols;
+    float4 gn = g_new[p];
+    float4 rn = r_new[p];
+    float4 gnrn = gn + rn;
+
+    float4 v = gn - gam[0] * (gnrn - g0[p] - r0[p]);
+    if (n_cols > 1) v -= gam[1] * (gnrn - g1[p] - r1[p]);
+    if (n_cols > 2) v -= gam[2] * (gnrn - g2[p] - r2[p]);
+    if (n_cols > 3) v -= gam[3] * (gnrn - g3[p] - r3[p]);
+    if (n_cols > 4) v -= gam[4] * (gnrn - g4[p] - r4[p]);
+    out_v[p] = v;
+}
 """
 
 
@@ -3352,7 +3941,11 @@ extern "C" __global__ void anderson_gram_blocks_m5(
     int n_cols,
     int block_sz
 ) {
+#ifdef __CUDACC__
+    __shared__ float smem[8 * 20];
+#else
     __shared__ float smem[256 * 20];
+#endif
 
     int n_blocks = (n_elem + block_sz - 1) / block_sz;
     int blk = blockIdx.x;
@@ -3364,12 +3957,8 @@ extern "C" __global__ void anderson_gram_blocks_m5(
     int end = start + block_sz < n_elem ? start + block_sz : n_elem;
 
     for (int b = blockIdx.y; b < b_sz; b += gridDim.y) {
-        float rhs_acc[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        float g_acc[15] = {
-            0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
-            0.0f, 0.0f, 0.0f, 0.0f, 0.0f
-        };
+        float acc[20];
+        for (int c = 0; c < 20; ++c) acc[c] = 0.0f;
         long long base = (long long)b * n_elem;
 
         for (int idx = start + tid; idx < end; idx += bdim) {
@@ -3382,19 +3971,42 @@ extern "C" __global__ void anderson_gram_blocks_m5(
             if (n_cols > 3) d[3] = rn - r3[p];
             if (n_cols > 4) d[4] = rn - r4[p];
 
-            int k = 0;
+            int k = 5;
             for (int i = 0; i < n_cols; ++i) {
                 float di = d[i];
-                rhs_acc[i] += di * rn;
+                acc[i] += di * rn;
                 for (int j = i; j < n_cols; ++j) {
-                    g_acc[k++] += di * d[j];
+                    acc[k++] += di * d[j];
                 }
             }
         }
 
+#ifdef __CUDACC__
+        int lane = tid & 31;
+        int wid = tid >> 5;
+        int n_warps = (bdim + 31) >> 5;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            for (int c = 0; c < 20; ++c) {
+                acc[c] += __shfl_down_sync(0xffffffffu, acc[c], offset);
+            }
+        }
+        if (lane == 0 && wid < 8) {
+            for (int c = 0; c < 20; ++c) {
+                smem[wid * 20 + c] = acc[c];
+            }
+        }
+        __syncthreads();
+        if (tid < 20) {
+            float s = 0.0f;
+            for (int w = 0; w < n_warps; ++w) {
+                s += smem[w * 20 + tid];
+            }
+            out_blocks[((long long)b * n_blocks + blk) * 20 + tid] = s;
+        }
+        __syncthreads();
+#else
         float* my_smem = smem + tid * 20;
-        for (int i = 0; i < 5; ++i) my_smem[i] = rhs_acc[i];
-        for (int k = 0; k < 15; ++k) my_smem[5 + k] = g_acc[k];
+        for (int c = 0; c < 20; ++c) my_smem[c] = acc[c];
         __syncthreads();
 
         for (int stride = bdim >> 1; stride > 0; stride >>= 1) {
@@ -3414,6 +4026,7 @@ extern "C" __global__ void anderson_gram_blocks_m5(
             }
         }
         __syncthreads();
+#endif
     }
 }
 
@@ -3474,7 +4087,8 @@ def fused_anderson_step_m5(
     """Single-read zero-scratch Anderson least-squares step for ``1 <= n_cols <= 5`` on MPS and CUDA NVRTC.
 
     Eliminates ``432 MiB`` of temporary ``diff_i`` / ``diff_j`` / ``tmp_flat`` allocations and
-    ``~150`` chunked ``torch.dot`` launches per Anderson step at ``192x256x256``.
+    ``~150`` chunked ``torch.dot`` launches per Anderson step at ``192x256x256``, using coalesced
+    256-thread SIMD / warp-shuffle block reductions on both Apple MPS and NVIDIA CUDA.
     """
     n_cols = len(r_hist) - 1
     if n_cols < 1 or n_cols > 5 or r_newest.dtype != torch.float32:
@@ -3510,10 +4124,11 @@ def fused_anderson_step_m5(
     n_blocks = max(1, (n_elem + block_sz - 1) // block_sz)
     out_blocks = torch.empty((b_sz, n_blocks, 20), device=dev, dtype=torch.float32)
     if use_mps:
-        dims_g = torch.tensor([n_elem, b_sz, n_cols, block_sz], device=dev, dtype=torch.int32)
+        dims_g = _cached_int4(dev, n_elem, b_sz, n_cols, block_sz)
         lib = _get_msl_lib("anderson_3d", _MSL_ANDERSON_3D)
         lib.anderson_gram_blocks_m5(
-            rn, rs[0], rs[1], rs[2], rs[3], rs[4], out_blocks, dims_g, threads=(n_blocks, b_sz, 1)
+            rn, rs[0], rs[1], rs[2], rs[3], rs[4], out_blocks, dims_g,
+            threads=(n_blocks * 256, b_sz, 1), group_size=(256, 1, 1),
         )
     else:
         fn_gram(
@@ -3528,28 +4143,38 @@ def fused_anderson_step_m5(
     del out_blocks
 
     rhs = summed[:, :n_cols].unsqueeze(2)
-    gram = torch.empty((b_sz, n_cols, n_cols), device=dev, dtype=torch.float32)
-    k = 0
-    for i in range(n_cols):
-        for j in range(i, n_cols):
-            val = summed[:, 5 + k]
-            gram[:, i, j] = val
-            if i != j:
-                gram[:, j, i] = val
-            k += 1
-    gram = gram + eye_reg[:n_cols, :n_cols]
+    idx_gather = _get_gram_gather_idx(dev, n_cols)
+    gram = summed[:, idx_gather].view(b_sz, n_cols, n_cols) + eye_reg[:n_cols, :n_cols]
     gamma = solve_spd_fn(gram, rhs).squeeze(1).contiguous()  # (b_sz, n_cols)
 
     out_v = torch.empty_like(gn)
     if use_mps:
-        dims_l = torch.tensor([n_elem, b_sz, n_cols, 0], device=dev, dtype=torch.int32)
-        lib.anderson_lincomb_m5(
-            gn, rn,
-            gs[0], gs[1], gs[2], gs[3], gs[4],
-            rs[0], rs[1], rs[2], rs[3], rs[4],
-            gamma, out_v, dims_l,
-            threads=(n_elem, b_sz, 1),
+        use_vec4 = (
+            (n_elem & 3) == 0
+            and (gn.storage_offset() & 3) == 0
+            and (rn.storage_offset() & 3) == 0
+            and all((t.storage_offset() & 3) == 0 for t in gs[:n_cols])
+            and all((t.storage_offset() & 3) == 0 for t in rs[:n_cols])
         )
+        if use_vec4:
+            n_vec4 = n_elem >> 2
+            dims_l4 = _cached_int4(dev, n_vec4, b_sz, n_cols, 0)
+            lib.anderson_lincomb_vec4_m5(
+                gn, rn,
+                gs[0], gs[1], gs[2], gs[3], gs[4],
+                rs[0], rs[1], rs[2], rs[3], rs[4],
+                gamma, out_v, dims_l4,
+                threads=(n_vec4, b_sz, 1),
+            )
+        else:
+            dims_l = _cached_int4(dev, n_elem, b_sz, n_cols, 0)
+            lib.anderson_lincomb_m5(
+                gn, rn,
+                gs[0], gs[1], gs[2], gs[3], gs[4],
+                rs[0], rs[1], rs[2], rs[3], rs[4],
+                gamma, out_v, dims_l,
+                threads=(n_elem, b_sz, 1),
+            )
     else:
         gx = min(_ceil_div(n_elem, 256), 1_048_576)
         gy = min(int(b_sz), 65535)

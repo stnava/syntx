@@ -1253,9 +1253,27 @@ def physical_to_normalized_fast(phys_coords, M, b):
     ``get_physical_to_normalized_affine``; returns the input shape (input must be viewable
     as (-1, dim))."""
     dim = phys_coords.shape[-1]
+    if dim == 3 and phys_coords.dtype == torch.float32:
+        from .core.kernels import fused_vec3_affine_3d
+
+        fast_out = fused_vec3_affine_3d(phys_coords, M, b)
+        if fast_out is not None:
+            return fast_out
     flat_phys = phys_coords.view(-1, dim)
     flat_norm = flat_phys @ M + b
     return flat_norm.view(phys_coords.shape)
+
+
+def physical_disp_to_normalized_fast(x_phys_base, disp, M, b):
+    """Fused ``(x_phys_base + disp) @ M + b`` avoiding intermediate ``x_phys_base + disp`` allocation
+    and ``(N, 3) @ (3, 3)`` GEMM overhead on 3-D ``float32`` MPS / CUDA NVRTC tensors."""
+    if disp.shape[-1] == 3 and disp.dtype == torch.float32:
+        from .core.kernels import fused_vec3_affine_3d
+
+        fast_out = fused_vec3_affine_3d(disp, M, b, add_base=x_phys_base)
+        if fast_out is not None:
+            return fast_out
+    return physical_to_normalized_fast(x_phys_base + disp, M, b)
 
 
 def physical_to_normalized_torch_cached(
@@ -1264,10 +1282,43 @@ def physical_to_normalized_torch_cached(
     """Physical points (tensor order) -> normalised (x, y, z) coordinates from reversed
     metadata tensors (see ``get_physical_to_normalized_affine``).
 
-    Nothing is cached here: (M, b) are rebuilt on every call; "cached" refers to the caller
-    keeping the metadata as tensors on the device.
+    Caches ``(M, b)`` on ``direction_t`` while the caller's metadata tensor objects remain
+    live and unmutated across iterations.
     """
-    M, b = get_physical_to_normalized_affine(shape_t, spacing_t, origin_t, direction_t)
+    import weakref
+
+    cached = getattr(direction_t, "_cached_norm_mb", None)
+    if (
+        cached is not None
+        and cached[0]() is shape_t
+        and cached[1] == shape_t._version
+        and cached[2]() is spacing_t
+        and cached[3] == spacing_t._version
+        and cached[4]() is origin_t
+        and cached[5] == origin_t._version
+        and cached[6] == direction_t._version
+    ):
+        M, b = cached[7], cached[8]
+    else:
+        M, b = get_physical_to_normalized_affine(shape_t, spacing_t, origin_t, direction_t)
+        if not (
+            torch.is_grad_enabled()
+            and (shape_t.requires_grad or spacing_t.requires_grad or origin_t.requires_grad or direction_t.requires_grad)
+        ):
+            try:
+                direction_t._cached_norm_mb = (
+                    weakref.ref(shape_t),
+                    shape_t._version,
+                    weakref.ref(spacing_t),
+                    spacing_t._version,
+                    weakref.ref(origin_t),
+                    origin_t._version,
+                    direction_t._version,
+                    M,
+                    b,
+                )
+            except AttributeError:
+                pass
     return physical_to_normalized_fast(phys_coords, M, b)
 
 

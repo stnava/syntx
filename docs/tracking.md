@@ -1,10 +1,26 @@
 # Tracking Summary
-current phase: v6.53.0 (`R61`: bitwise-deterministic native PyTorch Stage-2 `robust_cross_modal_rigid` with `stage1_mode` support and removal of legacy C++ `ants.registration` allowlist carve-outs; `R60`: dual-backend NVIDIA CUDA NVRTC + Apple MPS fused 3-D registration & separable Gaussian kernels)
+current phase: v6.54.0 (`R62`: dual-backend NVIDIA CUDA NVRTC + Apple MPS coalesced SIMD/warp-shuffle Anderson acceleration, `fused_vec3_affine_3d` coordinate transform, `fused_dual_fd_jacobian_min_3d` dual-order Jacobian, and bitwise-deterministic GPU digital diffeomorphism adjoints — `1.61x` / `-37.8%` `syntx.syn` speedup on 3-D Mindboggle `mbhard` with `0.000e+00` 2x bitwise reproducibility)
 next WP: downstream cohort deployment & cross-device validation
 blockers: none
-active work: none (`R61` complete, v6.53.0 released 2026-12-01)
+active work: none (`R62` complete, v6.54.0 released 2026-12-01)
 device: Apple Silicon MPS / NVIDIA CUDA NVRTC / CPU
 last updated: 2026-12-01
+
+---
+
+## R62 (Dual-Backend NVIDIA CUDA NVRTC + Apple MPS Coalesced Anderson Acceleration, `fused_vec3_affine_3d`, `fused_dual_fd_jacobian_min_3d`, and Bitwise-Deterministic GPU Digital Diffeomorphism Adjoints; v6.54.0, 2026-12-01)
+- **Coalesced 256-Thread SIMD / Warp-Shuffle `fused_anderson_step_m5` (`src/syntx/core/kernels.py`)**:
+  - Upgraded `_MSL_ANDERSON_3D` (`anderson_gram_blocks_m5`) from 1-thread-per-4,096-element stride-`16 KiB` serial loops to `group_size=(256, 1, 1)` (`8` SIMD groups x `32`) coalesced stride-`256` reads with hardware `simd_sum` + `threadgroup float smem[8 * 20]` (`640 B`) and `float4`-vectorized `anderson_lincomb_vec4_m5` (`154x` faster at `L4`: `11.90 -> 0.08 ms`; `86x` at `L2`: `32.62 -> 0.38 ms`; `17.6x` at `L1`: `44.37 -> 2.52 ms`), and upgraded `_CUDA_ANDERSON_3D` under `__CUDACC__` to warp-shuffle `__shfl_down_sync(0xffffffffu, ...)` + `__shared__ float smem[8 * 20]` (`20 KiB -> 640 B` shared memory per block, `100%` CUDA SM occupancy, `7 -> 1` `__syncthreads()` barriers), plus cached 1-shot index gather `_get_gram_gather_idx` and `_cached_int4` constant-buffer reuse.
+- **Dual-Backend Fused 3-Vector Affine Transform `fused_vec3_affine_3d` & Pre-Folded Coordinate Maps (`src/syntx/core/{kernels,grid,inverse,digital_diffeomorphism}.py`, `src/syntx/{spatial,syn}.py`)**:
+  - Added `vec3_affine_3d` (`_MSL_LNCC_3D` & `_CUDA_LNCC_3D`) and `physical_disp_to_normalized_fast` computing `((add_base + x) @ m_mat + bias)` in a single coalesced pass with `B=1` `add_base` broadcast and exact IEEE-754 `fma` dot product + uncontracted `+ bias` (`#pragma clang fp contract(off)` / `__fadd_rn`), eliminating `MPSMatrixMultiplication` `(N, 3) @ (3, 3)` dispatch overhead (`36.96 -> 1.24 ms/call`, **`29.8x` faster** on MPS) and cutting CUDA HBM traffic by **`2.6x`** (`3 -> 1` round-trips, `5.9 -> 2.26 GiB` at `(2, 192, 256, 256, 3)`), alongside weakref-cached `physical_to_normalized_torch_cached` and pre-folded per-level `syn.py` coordinate/gradient/CFL matrices.
+- **Dual-Backend `fused_dual_fd_jacobian_min_3d` & Bitwise-Deterministic GPU Digital Diffeomorphism Adjoints (`src/syntx/core/{kernels,digital_diffeomorphism}.py`)**:
+  - Added `dual_fd_jac_min_3d` (`_MSL_JACOBIAN_3D` & `_CUDA_JACOBIAN_3D`) evaluating `min(det2, det4)` (2nd + 4th order physical central-difference Jacobian determinants with `D_rev_T` and `s_D`) in registers in 1 pass (`4.5 GiB -> 201 MiB`, **`22x` less DRAM traffic** on MPS and CUDA).
+  - Replaced GPU `atomicAdd` / `index_put_` scatter races across `_eval_dual_fd_det_min_fast` (`_StaticSentinelGather0` collision-free `inv_src` gather-sum), `_eval_chord_errors_vox` (`_DynamicSentinelGather0` zero-`nonzero` sorted segmented reduction), `_multilinear_adjoint_scatter`, `_scatter_mapped_targets`, and `pullback_digital_diffeomorphism_to_halves` (`_deterministic_index_add_0_` 1-D `index_copy_` segmented reduction), eliminating the prior `1.33 mm` 2x GPU warp non-determinism while preserving CPU execution bitwise (`0.0`).
+- **Measured Uncontended 3-D Mindboggle `'mbhard'` Benchmark (`192 x 256 x 256`, `1.0 mm` iso, 62 DKT cortical labels, Apple MPS)**:
+  - `syntx.syn` (`regularizer='navier'`, GPU-resident): **`45.06 s -> 28.04 s` (`1.61x` faster / `-37.8%`)** deformable (`50.80 -> 33.68 s` e2e with shared `5.64 s` `robust_affine`), 62-region bidirectional DKT Sørensen–Dice **`0.6324`** (`v6.53.0`: `0.6323`), `syntx.liouville_determinant` folding **`0.0000%`** (`min_jac = 0.0874`), `ICE_phi1_max = 0.8932 mm` (`mean = 0.0124 mm`), and **2x replication diff = `0.000e+00` bitwise** across all 220 epoch losses, `midpoint_warp_{l2r,r2l}`, `warp_{l2r,r2l}`, and `fwd_chain`/`inv_chain`.
+  - `syntx.syn` (`navier`, NIfTI disk I/O `write_transforms=True`): **`47.10 s -> 30.96 s` (`1.52x` faster / `-34.3%`)**, bi-Dice **`0.6324`**, `0.0000%` folding.
+  - `syntx.syn` (`gaussian`): **`54.14 s -> 45.71 s` (`-15.6%`)**, bi-Dice **`0.6146`**, `0.0000%` folding; `syntx.greedy` (`navier`): **`4.48 -> 3.87 s` (`-13.6%`)** fwd-only and **`7.22 -> 5.94 s` (`-17.7%`)** bidirectional (`bi-Dice = 0.5893`).
+- **Verification**: `python3 -m antsxqc.lint src/syntx` -> `0 finding(s)` (no `.antsxqc-allow`); `pytest` across compiled host C++ CUDA twin + Apple MPS hardware kernel, digital diffeomorphism, inverse, Anderson, spatial, grid, Jacobian, reproducibility, and `syn` suites (`145 passed, 18 skipped, 0 failed`).
 
 ---
 

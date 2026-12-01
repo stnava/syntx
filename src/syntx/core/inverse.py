@@ -28,6 +28,7 @@ from .grid import (
     get_physical_grid_torch,
     get_physical_to_normalized_affine,
     physical_to_normalized_fast,
+    physical_disp_to_normalized_fast,
     physical_to_normalized_torch,
     physical_to_normalized_torch_cached,
     grid_sample_nd,
@@ -286,6 +287,8 @@ def update_inverse_field_nd_hybrid_lm(
     )
     boundary_mask = get_boundary_mask(spatial, device, dtype)
     W_disp_cf = torch.movedim(W_disp, -1, 1)
+    if not (W_disp.requires_grad and torch.is_grad_enabled()):
+        W_disp_cf = W_disp_cf.contiguous()
 
     if use_physical:
         if X_phys is None:
@@ -342,7 +345,7 @@ def update_inverse_field_nd_hybrid_lm(
 
     def _eval_full_error(v_field: torch.Tensor) -> torch.Tensor:
         if use_physical:
-            c_norm = physical_to_normalized_fast(X_base + v_field, M_norm, b_norm)
+            c_norm = physical_disp_to_normalized_fast(X_base, v_field, M_norm, b_norm)
         else:
             c_norm = X_base + v_field
         return sample_field_cf(W_disp_cf, c_norm).add_(v_field)
@@ -834,6 +837,8 @@ def update_inverse_field_nd_anderson(
             device=device, dtype=dtype
         )
         W_disp_cf = torch.movedim(W_disp, -1, 1)
+    if not (W_disp.requires_grad and torch.is_grad_enabled()):
+        W_disp_cf = W_disp_cf.contiguous()
 
     bshape = (B,) + (1,) * (W_disp.dim() - 1)
     ones_b = torch.ones(bshape, device=device, dtype=dtype)
@@ -843,9 +848,7 @@ def update_inverse_field_nd_anderson(
 
     def _eval_fp_residual(v_curr, compute_mean: bool = True):
         if use_physical:
-            coords_phys = X_phys + v_curr
-            coords_norm = physical_to_normalized_fast(coords_phys, M_norm, b_norm)
-            del coords_phys
+            coords_norm = physical_disp_to_normalized_fast(X_phys, v_curr, M_norm, b_norm)
             forward_at_inv = sample_field_cf(W_disp_cf, coords_norm)
             del coords_norm
             error = forward_at_inv.add_(v_curr)
@@ -1003,9 +1006,7 @@ def update_inverse_field_nd_anderson(
                 v_candidate.mul_(boundary_mask)
 
             if use_physical:
-                coords_phys_c = X_phys + v_candidate
-                coords_norm_c = physical_to_normalized_fast(coords_phys_c, M_norm, b_norm)
-                del coords_phys_c
+                coords_norm_c = physical_disp_to_normalized_fast(X_phys, v_candidate, M_norm, b_norm)
                 fwd_at_c = sample_field_cf(W_disp_cf, coords_norm_c)
                 del coords_norm_c
                 error_c = fwd_at_c.add_(v_candidate)
@@ -1185,6 +1186,8 @@ def update_inverse_field_nd(
         )
 
     W_disp_cf = torch.movedim(W_disp, -1, 1)
+    if not (W_disp.requires_grad and torch.is_grad_enabled()):
+        W_disp_cf = W_disp_cf.contiguous()
     v_k = -W_disp.clone() if W_inv_disp is None else W_inv_disp.clone()
     bshape = (B,) + (1,) * (W_disp.dim() - 1)
     ones_b = torch.ones(bshape, device=device, dtype=dtype)
@@ -1213,9 +1216,7 @@ def update_inverse_field_nd(
             )
 
         if use_physical:
-            coords_phys = X_phys + v_k
-            coords_norm = physical_to_normalized_fast(coords_phys, M_norm, b_norm)
-            del coords_phys
+            coords_norm = physical_disp_to_normalized_fast(X_phys, v_k, M_norm, b_norm)
             forward_at_inv = sample_field_cf(W_disp_cf, coords_norm)
             del coords_norm
             error = forward_at_inv.add_(v_k)
@@ -1344,7 +1345,13 @@ def compute_inverse_identity_error_nd(
     disp_fwd = warp_fwd if use_fwd_disp else (warp_fwd - X_phys)
     disp_inv = warp_inv if use_inv_disp else (warp_inv - X_phys)
 
-    y_norm = physical_to_normalized_torch(X_phys + disp_fwd, spatial_tuple, spacing_tuple, origin_tuple, direction)
+    if not (disp_fwd.requires_grad and torch.is_grad_enabled()):
+        _, _, _, _, M_ice, b_ice = _get_cached_phys_inv_meta(
+            spatial_tuple, spacing_tuple, origin_tuple, direction, device, dtype
+        )
+        y_norm = physical_disp_to_normalized_fast(X_phys, disp_fwd, M_ice, b_ice)
+    else:
+        y_norm = physical_to_normalized_torch(X_phys + disp_fwd, spatial_tuple, spacing_tuple, origin_tuple, direction)
     disp_inv_sampled = compose_grids(disp_inv, y_norm)
 
     return torch.norm(disp_fwd + disp_inv_sampled, dim=-1)

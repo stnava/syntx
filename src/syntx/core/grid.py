@@ -606,6 +606,7 @@ from ..spatial import (
     get_physical_grid_torch,
     get_physical_to_normalized_affine,
     physical_to_normalized_fast,
+    physical_disp_to_normalized_fast,
     _physical_to_normalized_torch_yfirst,
     physical_to_normalized_torch,
     physical_to_normalized_torch_cached,

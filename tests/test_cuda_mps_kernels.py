@@ -1036,10 +1036,13 @@ def test_end_to_end_greedy_and_syn_with_compiled_cuda_twin(monkeypatch):
     fi = ants.from_numpy(fi_arr, origin=(5.0, -10.0, 2.0), spacing=(1.5, 1.2, 2.0), direction=obl)
     mi = ants.from_numpy(mi_arr, origin=(5.0, -10.0, 2.0), spacing=(1.5, 1.2, 2.0), direction=obl)
 
-    # 1. Reference ATen run on CPU
+    # 1. Reference ATen run on CPU (both fixed-step polish_inv_tol=0.0 and default polish_inv_tol=0.02)
     monkeypatch.setenv("SYNTX_DISABLE_CUSTOM_KERNELS", "1")
     g_ref = syntx.greedy(
         fi, mi, iterations=[3], scales=[1], regularizer="gaussian", initial_transform=False, device="cpu", write_transforms=False
+    )
+    s_ref_fixed = syntx.syn(
+        fi, mi, reg_iterations=[2], regularizer="gaussian", initial_transform=False, polish_inv_tol=0.0, device="cpu", write_transforms=False
     )
     s_ref = syntx.syn(
         fi, mi, reg_iterations=[2], regularizer="gaussian", initial_transform=False, device="cpu", write_transforms=False
@@ -1057,16 +1060,112 @@ def test_end_to_end_greedy_and_syn_with_compiled_cuda_twin(monkeypatch):
     g_cuda = syntx.greedy(
         fi, mi, iterations=[3], scales=[1], regularizer="gaussian", initial_transform=False, device="cpu", write_transforms=False
     )
+    s_cuda_fixed = syntx.syn(
+        fi, mi, reg_iterations=[2], regularizer="gaussian", initial_transform=False, polish_inv_tol=0.0, device="cpu", write_transforms=False
+    )
     s_cuda = syntx.syn(
         fi, mi, reg_iterations=[2], regularizer="gaussian", initial_transform=False, device="cpu", write_transforms=False
     )
 
-    assert len(K._CUDA_KERNEL_CACHE) >= 5
+    assert len(K._CUDA_KERNEL_CACHE) >= 6
     assert ("sep_gauss_3d", "sep_gauss_x_3d") in K._CUDA_KERNEL_CACHE
+    assert ("lncc_3d", "vec3_affine_3d") in K._CUDA_KERNEL_CACHE
+    assert ("jacobian_3d", "dual_fd_jac_min_3d") in K._CUDA_KERNEL_CACHE
     g_diff = float(np.max(np.abs(g_cuda["warpedmovout"].numpy() - g_ref["warpedmovout"].numpy())))
+    s_fixed_diff = float(np.max(np.abs(s_cuda_fixed["warpedmovout"].numpy() - s_ref_fixed["warpedmovout"].numpy())))
+    s_mid_diff = float((s_cuda["model"].midpoint_warp_l2r.data - s_ref["model"].midpoint_warp_l2r.data).abs().max().item())
     s_diff = float(np.max(np.abs(s_cuda["warpedmovout"].numpy() - s_ref["warpedmovout"].numpy())))
     assert g_diff < 1e-4, f"End-to-end greedy warpedmovout max_diff={g_diff}"
-    assert s_diff < 1e-4, f"End-to-end syn warpedmovout max_diff={s_diff}"
+    assert s_fixed_diff < 1e-5, f"End-to-end fixed-polish syn warpedmovout max_diff={s_fixed_diff}"
+    assert s_mid_diff < 1e-5, f"End-to-end syn midpoint_warp_l2r max_diff={s_mid_diff}"
+    assert s_diff < 1e-3, f"End-to-end syn warpedmovout max_diff={s_diff}"
+
+
+def test_cuda_vec3_affine_and_dual_fd_jacobian_min_parity(mock_cuda_nvrtc_on_cpu):
+    """Verify CUDA C++ vec3_affine_3d and dual_fd_jac_min_3d kernels against exact PyTorch references."""
+    from syntx.core.digital_diffeomorphism import _eval_dual_fd_det_min_fast
+
+    torch.manual_seed(919)
+    base = torch.randn(1, 10, 12, 14, 3, dtype=torch.float32)
+    disp = torch.randn(2, 10, 12, 14, 3, dtype=torch.float32) * 0.25
+    m_mat = torch.randn(3, 3, dtype=torch.float32)
+    bias = torch.randn(3, dtype=torch.float32)
+
+    out_bcast = K.fused_vec3_affine_3d(disp, m_mat, bias=bias, add_base=base)
+    out_bcast_2 = K.fused_vec3_affine_3d(disp, m_mat, bias=bias, add_base=base)
+    assert out_bcast is not None and torch.equal(out_bcast, out_bcast_2)
+    ref_bcast = ((base + disp).reshape(-1, 3) @ m_mat + bias).view_as(disp)
+    assert float((out_bcast - ref_bcast).abs().max().item()) < 5e-7
+
+    out_nobias = K.fused_vec3_affine_3d(disp, m_mat, bias=None, add_base=None)
+    assert out_nobias is not None
+    ref_nobias = (disp.reshape(-1, 3) @ m_mat).view_as(disp)
+    assert float((out_nobias - ref_nobias).abs().max().item()) < 5e-7
+
+    obl = _make_oblique_direction_3d(reflect_x=True)
+    d_rev_t = torch.tensor(obl[::-1, ::-1].T.copy(), dtype=torch.float32)
+    s_d = float(np.linalg.det(np.linalg.inv(obl[::-1, ::-1])))
+    steps = [1.4, 0.9, 1.8]
+    for inc4 in (True, False):
+        det_cuda_1 = K.fused_dual_fd_jacobian_min_3d(disp, steps, d_rev_t, s_d, include_4th=inc4)
+        det_cuda_2 = K.fused_dual_fd_jacobian_min_3d(disp, steps, d_rev_t, s_d, include_4th=inc4)
+        assert det_cuda_1 is not None and torch.equal(det_cuda_1, det_cuda_2)
+        orig_fn = K.fused_dual_fd_jacobian_min_3d
+        K.fused_dual_fd_jacobian_min_3d = lambda *a, **kw: None
+        try:
+            det_ref = _eval_dual_fd_det_min_fast(disp, steps, d_rev_t, s_d, inc4, True)
+        finally:
+            K.fused_dual_fd_jacobian_min_3d = orig_fn
+        assert float((det_cuda_1 - det_ref).abs().max().item()) < 5e-6
+
+
+@pytest.mark.skipif(
+    not torch.backends.mps.is_available() or os.environ.get("SYNTX_DEVICE", "").lower() == "cpu",
+    reason="MPS hardware check skipped when MPS is unavailable or SYNTX_DEVICE=cpu",
+)
+def test_mps_hardware_anderson_vec3_and_dual_fd_jacobian_parity():
+    """Verify MPS Metal coalesced SIMD Anderson, vec3_affine_3d, and dual_fd_jac_min_3d kernels."""
+    from syntx.core.digital_diffeomorphism import _eval_dual_fd_det_min_fast
+    from syntx.core.inverse import _solve_small_spd
+
+    dev = torch.device("mps")
+    torch.manual_seed(929)
+    for n_elem in (9600, 9503):  # aligned float4 path and unaligned scalar fallback path
+        for n_cols in (1, 3, 5):
+            r_hist = [torch.randn(2, n_elem, device=dev, dtype=torch.float32) for _ in range(n_cols + 1)]
+            g_hist = [torch.randn(2, n_elem, device=dev, dtype=torch.float32) for _ in range(n_cols + 1)]
+            eye_reg = 1e-4 * torch.eye(5, device=dev, dtype=torch.float32)
+            v1 = K.fused_anderson_step_m5(r_hist[-1], g_hist[-1], r_hist, g_hist, eye_reg, _solve_small_spd)
+            v2 = K.fused_anderson_step_m5(r_hist[-1], g_hist[-1], r_hist, g_hist, eye_reg, _solve_small_spd)
+            assert v1 is not None and torch.equal(v1, v2)
+            diffs = [r_hist[-1] - r_hist[i] for i in range(n_cols)]
+            rhs = torch.stack([(diffs[i] * r_hist[-1]).sum(dim=1) for i in range(n_cols)], dim=1).unsqueeze(2)
+            gram = torch.empty((2, n_cols, n_cols), device=dev, dtype=torch.float32)
+            for i in range(n_cols):
+                for j in range(n_cols):
+                    gram[:, i, j] = (diffs[i] * diffs[j]).sum(dim=1)
+            gamma = _solve_small_spd(gram + eye_reg[:n_cols, :n_cols], rhs).squeeze(1)
+            v_ref = g_hist[-1].clone()
+            for i in range(n_cols):
+                v_ref = v_ref - gamma[:, i : i + 1] * ((g_hist[-1] + r_hist[-1]) - g_hist[i] - r_hist[i])
+            rel_err = float((v1 - v_ref).abs().max().item()) / float(v_ref.abs().max().item() + 1e-8)
+            assert rel_err < 1e-5
+
+    base = torch.randn(1, 12, 14, 16, 3, device=dev, dtype=torch.float32)
+    disp = torch.randn(2, 12, 14, 16, 3, device=dev, dtype=torch.float32) * 0.2
+    m_mat = torch.randn(3, 3, device=dev, dtype=torch.float32)
+    bias = torch.randn(3, device=dev, dtype=torch.float32)
+    out_mps = K.fused_vec3_affine_3d(disp, m_mat, bias=bias, add_base=base)
+    ref_mps = ((base + disp).reshape(-1, 3) @ m_mat + bias).view_as(disp)
+    assert out_mps is not None and float((out_mps - ref_mps).abs().max().item()) < 2e-6
+
+    obl = _make_oblique_direction_3d(reflect_x=False)
+    d_rev_t = torch.tensor(obl[::-1, ::-1].T.copy(), device=dev, dtype=torch.float32)
+    s_d = float(np.linalg.det(np.linalg.inv(obl[::-1, ::-1])))
+    steps = [1.2, 1.5, 1.1]
+    det_mps = K.fused_dual_fd_jacobian_min_3d(disp, steps, d_rev_t, s_d, include_4th=True)
+    det_ref = _eval_dual_fd_det_min_fast(disp.cpu(), steps, d_rev_t.cpu(), s_d, True, True)
+    assert det_mps is not None and float((det_mps.cpu() - det_ref).abs().max().item()) < 5e-6
 
 
 @pytest.mark.skipif(

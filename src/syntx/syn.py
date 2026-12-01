@@ -57,6 +57,7 @@ from .core.grid import (
     physical_to_normalized_torch_cached,
     get_physical_to_normalized_affine,
     physical_to_normalized_fast,
+    physical_disp_to_normalized_fast,
     resize_field,
     prepare_mid_images_and_gradients_torch,
 )
@@ -1439,6 +1440,7 @@ class SyNTo(nn.Module):
             from .core.kernels import (
                 exact_lncc_2sided_loss_and_grad_3d,
                 exact_mattes_mi_2sided_loss_and_grad_3d,
+                fused_vec3_affine_3d,
                 has_gpu_kernel_backend,
             )
             from .core.losses.cross_correlation import _get_window_count_views
@@ -1481,6 +1483,10 @@ class SyNTo(nn.Module):
                 and int(_fn0_cfg.num_bins) >= 6
             )
             _can_fused_2sided = bool(_can_fused_2sided_lncc or _can_fused_2sided_mi)
+            with torch.no_grad():
+                _M_cfl_lvl, _b_cfl_lvl = get_physical_to_normalized_affine(
+                    fixed_shape_t, fixed_spacing_t, fixed_origin_t, fixed_direction_t
+                )
             if _can_fused_2sided:
                 with torch.no_grad():
                     _M_nf_lvl, _b_nf_lvl = get_physical_to_normalized_affine(
@@ -1492,6 +1498,21 @@ class SyNTo(nn.Module):
                     _sc_f_lvl = compute_autograd_physical_scale(img_fixed_shape_t, img_fixed_spacing_t, device=device, dtype=dtype)
                     _sc_m_lvl = compute_autograd_physical_scale(moving_shape_t, moving_spacing_t, device=device, dtype=dtype)
                     _w0_syn_lvl = float(curr_metric_weights[0])
+                    _is_id_mphys = bool(
+                        torch.equal(M_phys, torch.eye(dim, device=device, dtype=dtype))
+                        and bool((t_phys == 0).all())
+                    )
+                    if _is_id_mphys:
+                        _M_mov_comp = _M_nm_lvl
+                        _b_mov_comp = _b_nm_lvl
+                        _M_gr_mat = _M_nm_lvl.t().contiguous()
+                    else:
+                        _M_mov_comp = (M_phys.t() @ _M_nm_lvl).contiguous()
+                        _b_mov_comp = (t_phys.reshape(-1) @ _M_nm_lvl + _b_nm_lvl).contiguous()
+                        _M_gr_mat = (_M_nm_lvl.t() @ M_phys).contiguous()
+                    _M_gl_mat = _M_nf_lvl.t().contiguous()
+                    _sc_f_w = _sc_f_lvl * _w0_syn_lvl
+                    _sc_m_w = _sc_m_lvl * _w0_syn_lvl
                     if _can_fused_2sided_lncc:
                         _ws_syn_lvl = int(_fn0_cfg.window_size)
                         _sq_syn_lvl = bool(_fn0_cfg.squared)
@@ -1515,8 +1536,8 @@ class SyNTo(nn.Module):
                             if _eff_cstride_syn > 1
                             else warp_r2l.detach()
                         )
-                        _c_norm = physical_to_normalized_fast(X_phys_img + _wl_ev, _M_nf_lvl, _b_nf_lvl)
-                        _y_norm = physical_to_normalized_fast((X_phys_img + _wr_ev) @ M_phys.t() + t_phys, _M_nm_lvl, _b_nm_lvl)
+                        _c_norm = physical_disp_to_normalized_fast(X_phys_img, _wl_ev, _M_nf_lvl, _b_nf_lvl)
+                        _y_norm = physical_disp_to_normalized_fast(X_phys_img, _wr_ev, _M_mov_comp, _b_mov_comp)
                         del _wl_ev, _wr_ev
                         _in_b = (
                             ((_c_norm >= -1.0) & (_c_norm <= 1.0)).all(dim=-1)
@@ -1538,8 +1559,16 @@ class SyNTo(nn.Module):
                         del _c_norm, _y_norm, _in_b
                         loss_t = _val_l * _w0_syn_lvl
                         metric_losses_dict[_fn0_cfg.metric] = _val_l
-                        _gl_img = (_g_cn @ _M_nf_lvl.t()).mul_(_sc_f_lvl * _w0_syn_lvl)
-                        _gr_img = ((_g_yn @ _M_nm_lvl.t()) @ M_phys).mul_(_sc_m_lvl * _w0_syn_lvl)
+                        _gl_img = fused_vec3_affine_3d(_g_cn, _M_gl_mat)
+                        if _gl_img is None:
+                            _gl_img = (_g_cn @ _M_gl_mat).mul_(_sc_f_w)
+                        else:
+                            _gl_img.mul_(_sc_f_w)
+                        _gr_img = fused_vec3_affine_3d(_g_yn, _M_gr_mat)
+                        if _gr_img is None:
+                            _gr_img = (_g_yn @ _M_gr_mat).mul_(_sc_m_w)
+                        else:
+                            _gr_img.mul_(_sc_m_w)
                         del _g_cn, _g_yn
                         if _eff_cstride_syn > 1:
                             _c_mult = float(np.prod(img_spatial)) / float(max(np.prod(curr_spatial), 1))
@@ -2341,11 +2370,9 @@ class SyNTo(nn.Module):
                             # Lagrangian Pullback (GEMINI.md): φ_new = φ_old - u ∘ (Id + φ_old)
                             # Uses SUBTRACTION to enforce correct velocity field pullback
                             # direction for gradient descent (delta points uphill).
-                            coords_phys_l = X_phys + warp_l2r
-                            coords_norm_l = physical_to_normalized_torch_cached(
-                                coords_phys_l, fixed_shape_t, fixed_spacing_t, fixed_origin_t, fixed_direction_t
+                            coords_norm_l = physical_disp_to_normalized_fast(
+                                X_phys, warp_l2r, _M_cfl_lvl, _b_cfl_lvl
                             )
-                            del coords_phys_l
                             # Pull back the velocity field u (delta_l) to the current configuration
                             delta_l_pb = F.grid_sample(delta_l.movedim(-1, 1), coords_norm_l, padding_mode='border', align_corners=True).movedim(1, -1)
                             del coords_norm_l, delta_l
@@ -2353,11 +2380,9 @@ class SyNTo(nn.Module):
                                 warp_l2r.sub_(delta_l_pb)
                             del delta_l_pb
                             
-                            coords_phys_r = X_phys + warp_r2l
-                            coords_norm_r = physical_to_normalized_torch_cached(
-                                coords_phys_r, fixed_shape_t, fixed_spacing_t, fixed_origin_t, fixed_direction_t
+                            coords_norm_r = physical_disp_to_normalized_fast(
+                                X_phys, warp_r2l, _M_cfl_lvl, _b_cfl_lvl
                             )
-                            del coords_phys_r
                             delta_r_pb = F.grid_sample(delta_r.movedim(-1, 1), coords_norm_r, padding_mode='border', align_corners=True).movedim(1, -1)
                             del coords_norm_r, delta_r
                             with torch.no_grad():

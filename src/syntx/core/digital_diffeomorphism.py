@@ -51,6 +51,7 @@ from .grid import (
     get_physical_grid_torch,
     get_physical_to_normalized_affine,
     physical_to_normalized_fast,
+    physical_disp_to_normalized_fast,
     sample_field_cf,
 )
 from .inverse import (
@@ -58,6 +59,223 @@ from .inverse import (
     _solve_spd_lm_torch,
 )
 from .smoothing import get_boundary_mask
+
+
+def _deterministic_index_add_0_(
+    dst_2d: torch.Tensor,
+    idx_1d: torch.Tensor,
+    src_2d: torch.Tensor,
+) -> None:
+    """Collision-free deterministic ``dst_2d.index_add_(0, idx_1d, src_2d)`` on MPS & CUDA."""
+    if idx_1d.numel() == 0:
+        return
+    if dst_2d.device.type == "cpu":
+        dst_2d.index_add_(0, idx_1d, src_2d)
+        return
+    order = torch.argsort(idx_1d, stable=True)
+    s_idx = idx_1d[order]
+    s_src = src_2d[order]
+    n = int(s_idx.shape[0])
+    is_first = torch.ones((n,), dtype=torch.bool, device=s_idx.device)
+    if n > 1:
+        is_first[1:] = s_idx[1:] != s_idx[:-1]
+    uniq_idx = s_idx[is_first]
+    n_uniq = int(uniq_idx.shape[0])
+    if n_uniq == n:
+        dst_2d.index_add_(0, s_idx, s_src)
+        return
+    pos = torch.arange(n, device=s_idx.device)
+    seg_id = torch.cumsum(is_first.to(torch.long), dim=0) - 1
+    rank = pos - pos[is_first][seg_id]
+    d_max = int(rank.amax().item()) + 1
+    c_dim = int(s_src.shape[1])
+    for r0 in range(0, d_max, 32):
+        w = min(32, d_max - r0)
+        buf = s_src.new_zeros((n_uniq * w, c_dim))
+        if d_max <= 32:
+            buf.index_copy_(0, seg_id * w + rank, s_src)
+        else:
+            m = (rank >= r0) & (rank < r0 + w)
+            buf.index_copy_(0, seg_id[m] * w + (rank[m] - r0), s_src[m])
+        dst_2d.index_add_(0, uniq_idx, buf.view(n_uniq, w, c_dim).sum(dim=1))
+
+
+def _build_static_gather_plan(idx: torch.Tensor, k_rows: int) -> dict:
+    """Precompute a zero-atomic, zero-sentinel-contention gather/adjoint plan for fixed ``idx``."""
+    out_shape = idx.shape
+    idx_flat = idx.reshape(-1)
+    n_flat = int(idx_flat.numel())
+    valid = (idx_flat >= 0) & (idx_flat < k_rows)
+    safe_idx = idx_flat.clamp(0, max(k_rows - 1, 0))
+    src_v = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+    if src_v.numel() == 0 or k_rows <= 0:
+        return {
+            "empty": True,
+            "out_shape": out_shape,
+            "k_rows": k_rows,
+        }
+    tgt_v = idx_flat[src_v]
+    if idx.device.type == "cpu":
+        return {
+            "empty": False,
+            "cpu": True,
+            "out_shape": out_shape,
+            "k_rows": k_rows,
+            "safe_idx": safe_idx,
+            "valid_f": valid.unsqueeze(-1),
+            "src_v": src_v,
+            "tgt_v": tgt_v,
+        }
+    order = torch.argsort(tgt_v, stable=True)
+    src_s = src_v[order]
+    tgt_s = tgt_v[order]
+    n = int(tgt_s.shape[0])
+    is_first = torch.ones((n,), dtype=torch.bool, device=idx.device)
+    if n > 1:
+        is_first[1:] = tgt_s[1:] != tgt_s[:-1]
+    uniq_idx = tgt_s[is_first]
+    n_uniq = int(uniq_idx.shape[0])
+    inv_src = None
+    if n_uniq == n:
+        d_max = 1
+        seg_id = None
+        rank = None
+    else:
+        pos = torch.arange(n, device=idx.device)
+        seg_id = torch.cumsum(is_first.to(torch.long), dim=0) - 1
+        rank = pos - pos[is_first][seg_id]
+        d_max = int(rank.amax().item()) + 1
+        if d_max <= 64:
+            inv_src = torch.full((k_rows, d_max), n_flat, dtype=torch.long, device=idx.device)
+            inv_src[tgt_s, rank] = src_s
+    return {
+        "empty": False,
+        "cpu": False,
+        "out_shape": out_shape,
+        "k_rows": k_rows,
+        "safe_idx": safe_idx,
+        "valid_f": valid.unsqueeze(-1),
+        "src_s": src_s,
+        "uniq_idx": uniq_idx,
+        "n_uniq": n_uniq,
+        "d_max": d_max,
+        "inv_src": inv_src,
+        "seg_id": seg_id,
+        "rank": rank,
+    }
+
+
+class _StaticSentinelGather0(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, plan: dict) -> torch.Tensor:
+        ctx.plan = plan
+        c_dim = int(x.shape[1])
+        out_sh = (*plan["out_shape"], c_dim)
+        if plan["empty"]:
+            return x.new_zeros(out_sh)
+        gathered = x[plan["safe_idx"]] * plan["valid_f"].to(x.dtype)
+        return gathered.view(out_sh)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        plan = ctx.plan
+        c_dim = int(grad_out.shape[-1])
+        k_rows = int(plan["k_rows"])
+        if plan["empty"]:
+            return grad_out.new_zeros((k_rows, c_dim)), None
+        g_flat = grad_out.reshape(-1, c_dim)
+        if plan["cpu"]:
+            grad_x = grad_out.new_zeros((k_rows, c_dim))
+            grad_x.index_add_(0, plan["tgt_v"], g_flat[plan["src_v"]])
+            return grad_x, None
+        inv_src = plan["inv_src"]
+        if inv_src is not None:
+            g_pad = torch.cat([g_flat, grad_out.new_zeros((1, c_dim))], dim=0)
+            return g_pad[inv_src].sum(dim=1), None
+        grad_x = grad_out.new_zeros((k_rows, c_dim))
+        g_s = g_flat[plan["src_s"]]
+        d_max = int(plan["d_max"])
+        if d_max == 1:
+            grad_x[plan["uniq_idx"]] = g_s
+            return grad_x, None
+        n_uniq = int(plan["n_uniq"])
+        seg_id = plan["seg_id"]
+        rank = plan["rank"]
+        uniq_idx = plan["uniq_idx"]
+        for r0 in range(0, d_max, 32):
+            w = min(32, d_max - r0)
+            buf = g_s.new_zeros((n_uniq, w, c_dim))
+            if d_max <= 32:
+                buf[seg_id, rank] = g_s
+            else:
+                m = (rank >= r0) & (rank < r0 + w)
+                buf[seg_id[m], rank[m] - r0] = g_s[m]
+            grad_x.index_add_(0, uniq_idx, buf.sum(dim=1))
+        return grad_x, None
+
+
+class _DynamicSentinelGather0(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, a_idx: torch.Tensor) -> torch.Tensor:
+        k_rows = int(x.shape[0])
+        c_dim = int(x.shape[1])
+        out_sh = (*a_idx.shape, c_dim)
+        if k_rows <= 0 or a_idx.numel() == 0:
+            ctx.empty = True
+            ctx.k_rows = k_rows
+            return x.new_zeros(out_sh)
+        valid = (a_idx >= 0) & (a_idx < k_rows)
+        ctx.empty = False
+        ctx.k_rows = k_rows
+        ctx.save_for_backward(a_idx, valid)
+        safe = a_idx.clamp(0, k_rows - 1)
+        return (x[safe] * valid.unsqueeze(-1).to(x.dtype)).view(out_sh)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        k_rows = int(ctx.k_rows)
+        c_dim = int(grad_out.shape[-1])
+        grad_x = grad_out.new_zeros((k_rows, c_dim))
+        if ctx.empty:
+            return grad_x, None
+        a_idx, valid = ctx.saved_tensors
+        g_flat = grad_out.reshape(-1, c_dim)
+        if grad_out.device.type == "cpu":
+            v_flat = valid.reshape(-1)
+            idx_v = a_idx.reshape(-1)[v_flat]
+            if idx_v.numel() > 0:
+                grad_x.index_add_(0, idx_v, g_flat[v_flat])
+            return grad_x, None
+        idx_clamped = torch.where(valid, a_idx, k_rows).reshape(-1)
+        order = torch.argsort(idx_clamped, stable=True)
+        n_valid = int(valid.sum().item())
+        if n_valid <= 0:
+            return grad_x, None
+        ord_v = order[:n_valid]
+        s_idx = idx_clamped[ord_v]
+        s_src = g_flat[ord_v]
+        is_first = torch.ones((n_valid,), dtype=torch.bool, device=s_idx.device)
+        if n_valid > 1:
+            is_first[1:] = s_idx[1:] != s_idx[:-1]
+        uniq_idx = s_idx[is_first]
+        n_uniq = int(uniq_idx.shape[0])
+        if n_uniq == n_valid:
+            grad_x.index_add_(0, s_idx, s_src)
+            return grad_x, None
+        pos = torch.arange(n_valid, device=s_idx.device)
+        seg_id = torch.cumsum(is_first.to(torch.long), dim=0) - 1
+        rank = pos - pos[is_first][seg_id]
+        d_max = int(rank.amax().item()) + 1
+        for r0 in range(0, d_max, 32):
+            w = min(32, d_max - r0)
+            buf = s_src.new_zeros((n_uniq * w, c_dim))
+            if d_max <= 32:
+                buf.index_copy_(0, seg_id * w + rank, s_src)
+            else:
+                m = (rank >= r0) & (rank < r0 + w)
+                buf.index_copy_(0, seg_id[m] * w + (rank[m] - r0), s_src[m])
+            grad_x.index_add_(0, uniq_idx, buf.view(n_uniq, w, c_dim).sum(dim=1))
+        return grad_x, None
 
 
 def _cofactor_transpose_nd(F_mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -180,6 +398,17 @@ def _eval_dual_fd_det_min_fast(
     using the exact determinant identity ``det(I + G D_rev^-1) = s_D * det(D_rev^T + G_ax)``."""
     dim = u.shape[-1]
     u_fd = u if use_physical else torch.flip(u, dims=[-1])
+    if (
+        dim == 3
+        and u_fd.ndim == 5
+        and u_fd.dtype == torch.float32
+        and not (u_fd.requires_grad and torch.is_grad_enabled())
+    ):
+        from .kernels import fused_dual_fd_jacobian_min_3d
+
+        fast_min = fused_dual_fd_jacobian_min_3d(u_fd, steps_rev, D_rev_T, s_D, include_4th=include_4th)
+        if fast_min is not None:
+            return fast_min
     r2_list: list[torch.Tensor] = []
     r4_list: list[torch.Tensor] = []
     view_bcast_base = [1] * (u_fd.ndim - 1) + [dim]
@@ -699,6 +928,7 @@ def _build_sparse_dual_fd_stencil(
         "inv_sb_ax": [s.unsqueeze(-1) for s in inv_span_bwd_list],
         "sten_batch": sten_coords[:, 0],
     }
+    combined_slots = [*ip1_act_list, *im1_act_list]
     if include_4th:
         out["im2"] = torch.stack(im2_list, dim=-1)
         out["ip2"] = torch.stack(ip2_list, dim=-1)
@@ -707,10 +937,15 @@ def _build_sparse_dual_fd_stencil(
         out["ip2_ax"] = ip2_list
         out["im2_act_ax"] = im2_act_list
         out["ip2_act_ax"] = ip2_act_list
+        combined_slots.extend(ip2_act_list)
+        combined_slots.extend(im2_act_list)
         out["inv_12h_s"] = [
             0.0 if spatial[ax] <= 1 else (1.0 / max(12.0 * float(steps_fd[ax]), 1e-12))
             for ax in range(dim)
         ]
+    combined_slots.append(sten_in_act)
+    if sten_in_act.device.type != "cpu":
+        out["combined_act_plan"] = _build_static_gather_plan(torch.stack(combined_slots, dim=0), k_act)
     return out
 
 
@@ -761,22 +996,35 @@ def _eval_sparse_row_step(
     smoothness ``sm`` from perturbation ``delta`` ``(K_act, dim)`` using direct sentinel-row
     active indexing (zero ``z_pool.index_add`` atomic scatter on forward/backward)."""
     d_fd = delta if use_physical else torch.flip(delta, dims=[-1])
-    dp = torch.cat([d_fd, d_fd.new_zeros((1, d_fd.shape[-1]))], dim=0)
-    dc = dp[stencil["sten_in_act"]]
     dim = d_fd.shape[-1]
     inc4 = stencil["include_4th"]
+    use_gpu_plan = d_fd.device.type != "cpu" and "combined_act_plan" in stencil
+    if use_gpu_plan:
+        all_g = _StaticSentinelGather0.apply(d_fd, stencil["combined_act_plan"])
+        dc = all_g[-1]
+    else:
+        dp = torch.cat([d_fd, d_fd.new_zeros((1, dim))], dim=0)
+        dc = dp[stencil["sten_in_act"]]
     r2, r4, rp, rm = [], [], [], []
     sm = d_fd.new_zeros(())
     for ax in range(dim):
-        hi1 = dp[stencil["ip1_act_ax"][ax]]
-        lo1 = dp[stencil["im1_act_ax"][ax]]
+        if use_gpu_plan:
+            hi1 = all_g[ax]
+            lo1 = all_g[dim + ax]
+        else:
+            hi1 = dp[stencil["ip1_act_ax"][ax]]
+            lo1 = dp[stencil["im1_act_ax"][ax]]
         fd = hi1 - dc
         bd = dc - lo1
         sm = sm + (fd.square() + bd.square() + 0.5 * (fd - bd).square()).sum()
         r2.append(row_bases["m2"][ax] + (hi1 - lo1) * stencil["inv_s2_ax"][ax])
         if inc4:
-            hi2 = dp[stencil["ip2_act_ax"][ax]]
-            lo2 = dp[stencil["im2_act_ax"][ax]]
+            if use_gpu_plan:
+                hi2 = all_g[2 * dim + ax]
+                lo2 = all_g[3 * dim + ax]
+            else:
+                hi2 = dp[stencil["ip2_act_ax"][ax]]
+                lo2 = dp[stencil["im2_act_ax"][ax]]
             r4.append(
                 row_bases["m4"][ax]
                 + (lo2 - 8.0 * lo1 + 8.0 * hi1 - hi2) * stencil["inv_12h_s"][ax]
@@ -867,10 +1115,16 @@ def _gather_multilinear_sparse(
     val = u0_flat[c_idx]
     k_act = int(delta_act.shape[0])
     if k_act > 0 and lut_act.numel() > 0:
-        d_pad = torch.cat([delta_act, delta_act.new_zeros((1, delta_act.shape[-1]))], dim=0)
         a_idx = lut_act[c_idx]
-        a_safe = torch.where(a_idx >= 0, a_idx, k_act)
-        val = val + d_pad[a_safe]
+        if delta_act.device.type == "cpu":
+            d_pad = torch.cat([delta_act, delta_act.new_zeros((1, delta_act.shape[-1]))], dim=0)
+            a_safe = torch.where(a_idx >= 0, a_idx, k_act)
+            val = val + d_pad[a_safe]
+        elif not (delta_act.requires_grad and torch.is_grad_enabled()):
+            valid = (a_idx >= 0) & (a_idx < k_act)
+            val = val + delta_act[a_idx.clamp(0, k_act - 1)] * valid.unsqueeze(-1).to(dtype)
+        else:
+            val = val + _DynamicSentinelGather0.apply(delta_act, a_idx)
     wv = w_c.unsqueeze(-1) * val
     out = wv[:, 0]
     for ci in range(1, wv.shape[1]):
@@ -975,10 +1229,10 @@ def _splat_multilinear_grad_inplace(
         omy, omx = 1.0 - ty, 1.0 - tx
 
         flat = grad_grid.view(-1, 2)
-        flat.index_add_(0, iy0 * W + ix0, weights * (omy * omx))
-        flat.index_add_(0, iy0 * W + ix1, weights * (omy * tx))
-        flat.index_add_(0, iy1 * W + ix0, weights * (ty * omx))
-        flat.index_add_(0, iy1 * W + ix1, weights * (ty * tx))
+        _deterministic_index_add_0_(flat, iy0 * W + ix0, weights * (omy * omx))
+        _deterministic_index_add_0_(flat, iy0 * W + ix1, weights * (omy * tx))
+        _deterministic_index_add_0_(flat, iy1 * W + ix0, weights * (ty * omx))
+        _deterministic_index_add_0_(flat, iy1 * W + ix1, weights * (ty * tx))
         return
 
     Z, Y, X, _ = grad_grid.shape
@@ -998,14 +1252,14 @@ def _splat_multilinear_grad_inplace(
 
     flat = grad_grid.view(-1, 3)
     sz, sy = Y * X, X
-    flat.index_add_(0, iz0 * sz + iy0 * sy + ix0, weights * (omz * omy * omx))
-    flat.index_add_(0, iz0 * sz + iy0 * sy + ix1, weights * (omz * omy * tx))
-    flat.index_add_(0, iz0 * sz + iy1 * sy + ix0, weights * (omz * ty * omx))
-    flat.index_add_(0, iz0 * sz + iy1 * sy + ix1, weights * (omz * ty * tx))
-    flat.index_add_(0, iz1 * sz + iy0 * sy + ix0, weights * (tz * omy * omx))
-    flat.index_add_(0, iz1 * sz + iy0 * sy + ix1, weights * (tz * omy * tx))
-    flat.index_add_(0, iz1 * sz + iy1 * sy + ix0, weights * (tz * ty * omx))
-    flat.index_add_(0, iz1 * sz + iy1 * sy + ix1, weights * (tz * ty * tx))
+    _deterministic_index_add_0_(flat, iz0 * sz + iy0 * sy + ix0, weights * (omz * omy * omx))
+    _deterministic_index_add_0_(flat, iz0 * sz + iy0 * sy + ix1, weights * (omz * omy * tx))
+    _deterministic_index_add_0_(flat, iz0 * sz + iy1 * sy + ix0, weights * (omz * ty * omx))
+    _deterministic_index_add_0_(flat, iz0 * sz + iy1 * sy + ix1, weights * (omz * ty * tx))
+    _deterministic_index_add_0_(flat, iz1 * sz + iy0 * sy + ix0, weights * (tz * omy * omx))
+    _deterministic_index_add_0_(flat, iz1 * sz + iy0 * sy + ix1, weights * (tz * omy * tx))
+    _deterministic_index_add_0_(flat, iz1 * sz + iy1 * sy + ix0, weights * (tz * ty * omx))
+    _deterministic_index_add_0_(flat, iz1 * sz + iy1 * sy + ix1, weights * (tz * ty * tx))
 
 
 def _smooth_max_nd(
@@ -1850,12 +2104,14 @@ def _prepare_chord_eval_split(
         sa_flat = stat_flat[has_act]
         base_sum_sa = base_sum[has_act].contiguous()
         in_sa = in_s[has_act].contiguous()
-        a_sa = a_all[has_act].clamp_min(0).contiguous()
+        a_sa_raw = a_all[has_act].contiguous()
+        a_sa = a_sa_raw.clamp_min(0).contiguous()
         w_sa = (w_c[has_act] * (a_all[has_act] >= 0).to(dtype)).unsqueeze(-1).contiguous()
     else:
         sa_flat = mov_flat.new_zeros((0,))
         base_sum_sa = u_self_flat.new_zeros((0, u_self_flat.shape[-1]))
         in_sa = u_self_flat.new_zeros((0,))
+        a_sa_raw = mov_flat.new_zeros((0, 1))
         a_sa = mov_flat.new_zeros((0, 1))
         w_sa = u_self_flat.new_zeros((0, 1, 1))
 
@@ -1870,6 +2126,7 @@ def _prepare_chord_eval_split(
         "base_sum_sa": base_sum_sa,
         "in_sa": in_sa,
         "a_sa": a_sa,
+        "a_sa_raw": a_sa_raw,
         "w_sa": w_sa,
     }
     return plan, reordered_extras
@@ -1898,7 +2155,14 @@ def _eval_chord_split(
         r_m = (u_s + u_o) @ err_to_vox_mat
         parts.append((torch.sqrt((r_m * r_m).sum(dim=-1) + 1e-12) - 1e-6) * in_m)
     if plan["in_sa"].numel() > 0:
-        du_o = (delta_other[plan["a_sa"]] * plan["w_sa"]).sum(dim=1)
+        if delta_other.device.type == "cpu":
+            du_o = (delta_other[plan["a_sa"]] * plan["w_sa"]).sum(dim=1)
+        else:
+            k_other = int(delta_other.shape[0])
+            if plan.get("_a_sa_plan_k") != k_other:
+                plan["_a_sa_plan"] = _build_static_gather_plan(plan["a_sa_raw"], k_other)
+                plan["_a_sa_plan_k"] = k_other
+            du_o = (_StaticSentinelGather0.apply(delta_other, plan["_a_sa_plan"]) * plan["w_sa"]).sum(dim=1)
         r_sa = (plan["base_sum_sa"] + du_o) @ err_to_vox_mat
         parts.append((torch.sqrt((r_sa * r_sa).sum(dim=-1) + 1e-12) - 1e-6) * plan["in_sa"])
     if not parts:
@@ -2644,18 +2908,27 @@ def enforce_digital_diffeomorphism_nd(
         return bool(torch.stack(face_flags).any().item())
 
     def _eval_chord_errors_vox(u_f: torch.Tensor, u_i: torch.Tensor):
-        u_f_cf = torch.movedim(u_f, -1, 1)
-        u_i_cf = torch.movedim(u_i, -1, 1)
+        from .kernels import fused_vec3_affine_3d
+
+        u_f_cf = torch.movedim(u_f, -1, 1).contiguous()
+        u_i_cf = torch.movedim(u_i, -1, 1).contiguous()
         if use_physical:
-            y_norm = physical_to_normalized_fast(X_base + u_f, M_norm, b_norm)
-            x_norm = physical_to_normalized_fast(X_base + u_i, M_norm, b_norm)
+            y_norm = physical_disp_to_normalized_fast(X_base, u_f, M_norm, b_norm)
+            x_norm = physical_disp_to_normalized_fast(X_base, u_i, M_norm, b_norm)
         else:
             y_norm = X_base + u_f
             x_norm = X_base + u_i
         in_y = ((y_norm >= -1.0) & (y_norm <= 1.0)).all(dim=-1) & domain_mask.unsqueeze(0)
         in_x = ((x_norm >= -1.0) & (x_norm <= 1.0)).all(dim=-1) & domain_mask.unsqueeze(0)
-        r_fi = (u_f + sample_field_cf(u_i_cf, y_norm)) @ err_to_vox_mat
-        r_if = (u_i + sample_field_cf(u_f_cf, x_norm)) @ err_to_vox_mat
+        s_ui = sample_field_cf(u_i_cf, y_norm)
+        s_uf = sample_field_cf(u_f_cf, x_norm)
+        r_fi = fused_vec3_affine_3d(s_ui, err_to_vox_mat, add_base=u_f)
+        if r_fi is None:
+            r_fi = (u_f + s_ui) @ err_to_vox_mat
+        r_if = fused_vec3_affine_3d(s_uf, err_to_vox_mat, add_base=u_i)
+        if r_if is None:
+            r_if = (u_i + s_uf) @ err_to_vox_mat
+        del s_ui, s_uf
         n_fi = torch.linalg.vector_norm(r_fi, dim=-1) * in_y.to(dtype)
         n_if = torch.linalg.vector_norm(r_if, dim=-1) * in_x.to(dtype)
         return r_fi, r_if, n_fi, n_if
@@ -2685,7 +2958,18 @@ def enforce_digital_diffeomorphism_nd(
             ttup = tuple(yv[:, d] for d in range(dim))
             tgt[b_i][ttup] = True
             if warm is not None:
-                warm[b_i][ttup] = -us
+                if yv.device.type == "cpu":
+                    warm[b_i][ttup] = -us
+                else:
+                    t_lin = yv[:, 0]
+                    for d_ax in range(1, dim):
+                        t_lin = t_lin * int(spatial[d_ax]) + yv[:, d_ax]
+                    order_w = torch.argsort(t_lin, stable=True)
+                    t_s = t_lin[order_w]
+                    is_last = torch.ones((t_s.shape[0],), dtype=torch.bool, device=t_s.device)
+                    if t_s.shape[0] > 1:
+                        is_last[:-1] = t_s[:-1] != t_s[1:]
+                    warm.view(B, -1, dim)[b_i, t_s[is_last]] = -us[order_w[is_last]]
         if not any_hit:
             return tgt, None
         if dilate_r > 0:
@@ -3290,7 +3574,7 @@ def pullback_digital_diffeomorphism_to_halves(
 
             cand_r2l = w_r2l.clone()
             if m_flat.numel() > 0:
-                cand_r2l.view(-1, dim).index_add_(0, m_flat, (0.5 * scale) * delta_at_m_sub)
+                _deterministic_index_add_0_(cand_r2l.view(-1, dim), m_flat, (0.5 * scale) * delta_at_m_sub)
 
             cand_l2r = _pointwise_lm_refine_subset(
                 cand_l2r_inv,
