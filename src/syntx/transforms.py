@@ -103,10 +103,33 @@ class ContinuousField:
 
         if hasattr(image_or_array, "spacing") and hasattr(image_or_array, "direction"):
             img = image_or_array
-            arr = img.numpy()
             self.origin = tuple(float(x) for x in img.origin[:3])
             self.spacing = tuple(float(x) for x in img.spacing[:3])
             self.direction = np.asarray(img.direction[:3, :3], dtype=np.float64)
+            if (
+                not getattr(img, "has_components", False)
+                and hasattr(img, "view")
+                and callable(img.view)
+                and len(img.shape) == 3
+            ):
+                v_zyx = img.view().T  # zero-copy C-contiguous (Nz, Ny, Nx) view of ITK Fortran buffer
+                if v_zyx.flags["C_CONTIGUOUS"]:
+                    self.is_vector = False
+                    self.spatial_shape = tuple(int(s) for s in img.shape[:3])
+                    src_zyx = np.asarray(v_zyx, dtype=np.float32) if (self.device.type == "mps" and v_zyx.dtype == np.float64) else v_zyx
+                    self.tensor = (
+                        torch.as_tensor(src_zyx, device=self.device, dtype=self.dtype).unsqueeze(0).unsqueeze(0)
+                    )
+                    self.M_norm, self.b_norm = get_physical_to_normalized_affine(
+                        shape=self.spatial_shape,
+                        spacing=self.spacing,
+                        origin=self.origin,
+                        direction=self.direction,
+                        device=self.device,
+                        dtype=self.dtype,
+                    )
+                    return
+            arr = img.numpy()
         else:
             arr = np.asarray(image_or_array)
             self.origin = origin if origin is not None else (0.0, 0.0, 0.0)
@@ -260,6 +283,7 @@ class TransformElement:
     invert: bool = False
     matrix: np.ndarray | None = dc_field(default=None, repr=False, compare=False, hash=False)
     offset: np.ndarray | None = dc_field(default=None, repr=False, compare=False, hash=False)
+    center: np.ndarray | None = dc_field(default=None, repr=False, compare=False, hash=False)
     field: ContinuousField | None = dc_field(default=None, repr=False, compare=False, hash=False)
     grad_field: ContinuousField | None = dc_field(default=None, repr=False, compare=False, hash=False)
     disp_2d_yx: torch.Tensor | None = dc_field(default=None, repr=False, compare=False, hash=False)
@@ -275,6 +299,7 @@ class TransformElement:
         invert: bool = False,
         kind: Kind = "affine",
         path: str = "<memory>",
+        center: Any = None,
     ) -> TransformElement:
         """Construct an in-memory physical linear transform ``y = M_phys @ x + t_phys`` (or its inverse when ``invert=True``)."""
         m_arr = (
@@ -287,12 +312,22 @@ class TransformElement:
             if isinstance(t_phys, torch.Tensor)
             else np.asarray(t_phys, dtype=np.float64)
         )
+        c_arr = (
+            None
+            if center is None
+            else (
+                center.detach().cpu().numpy().astype(np.float64).reshape(-1)
+                if isinstance(center, torch.Tensor)
+                else np.asarray(center, dtype=np.float64).reshape(-1)
+            )
+        )
         return cls(
             path=str(path),
             kind=kind,
             invert=bool(invert),
             matrix=m_arr,
             offset=t_arr.reshape(-1),
+            center=c_arr,
             cache_token=_alloc_mem_tx_id(),
         )
 
@@ -1065,15 +1100,46 @@ def _bspline_prefilter_and_pad_5d(t_bcdhw: torch.Tensor) -> torch.Tensor:
 
 
 def _sample_bspline_padded_5d(
-    c_pad: torch.Tensor, cidx_b: torch.Tensor, shape_t: torch.Tensor
+    c_pad: torch.Tensor,
+    cidx_b: torch.Tensor,
+    shape_t: torch.Tensor,
+    *,
+    check_inside: bool = False,
+    defaultvalue: float = 0.0,
+    scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Evaluate 3D cubic B-spline on mirror-padded coefficients ``c_pad`` ``(B, C, Z+4, Y+4, X+4)``
-    at continuous voxel indices ``cidx_b`` ``(B, N_pts, 3)`` via exact 8-tap trilinear decomposition
-    (Sigg & Hadwiger 2005), returning ``(B, C, N_pts)``."""
+    at continuous voxel indices ``cidx_b`` ``(1|B, N_pts, 3)`` via fused GPU kernel (MPS / CUDA NVRTC)
+    or exact 8-tap trilinear decomposition (Sigg & Hadwiger 2005) on CPU, returning ``(B, C, N_pts)``."""
+    from .core.kernels import fused_bspline_sample_cidx_3d
+
+    shape_xyz = (int(c_pad.shape[4]) - 4, int(c_pad.shape[3]) - 4, int(c_pad.shape[2]) - 4)
+    fast = fused_bspline_sample_cidx_3d(
+        c_pad,
+        cidx_b,
+        shape_xyz,
+        check_inside=check_inside,
+        defaultvalue=defaultvalue,
+        scales=scales,
+    )
+    if fast is not None:
+        return fast
+
     b_sz, n_ch = int(c_pad.shape[0]), int(c_pad.shape[1])
     n_pts = int(cidx_b.shape[1])
+    if int(cidx_b.shape[0]) == 1 and b_sz > 1:
+        cidx_eval = cidx_b
+        b_grid = 1
+    else:
+        cidx_eval = cidx_b
+        b_grid = b_sz
+
+    inside_mask: torch.Tensor | None = None
+    if check_inside:
+        inside_mask = ((cidx_eval >= -0.5 - 1e-5) & (cidx_eval < (shape_t - 0.5) - 1e-5)).all(dim=-1)
+
     c_clamped = torch.minimum(
-        torch.maximum(cidx_b, torch.full_like(shape_t, -0.5)), shape_t - 0.5 - 1e-6
+        torch.maximum(cidx_eval, torch.full_like(shape_t, -0.5)), shape_t - 0.5 - 1e-6
     )
     i0 = torch.floor(c_clamped)
     t = c_clamped - i0
@@ -1090,6 +1156,7 @@ def _sample_bspline_padded_5d(
     norm1 = ((i0 + 3.0) + w3 / g1.clamp(min=1e-12)) / pad_half_span - 1.0
     del i0, w0, w1, w3
 
+    c_in = c_pad.view(1, b_sz * n_ch, c_pad.shape[2], c_pad.shape[3], c_pad.shape[4]) if b_grid == 1 and b_sz > 1 else c_pad
     acc = torch.zeros((b_sz, n_ch, n_pts), dtype=c_pad.dtype, device=c_pad.device)
     for bx in (0, 1):
         gx = g0[..., 0] if bx == 0 else g1[..., 0]
@@ -1101,11 +1168,23 @@ def _sample_bspline_padded_5d(
             for bz in (0, 1):
                 gz = g0[..., 2] if bz == 0 else g1[..., 2]
                 nz = norm0[..., 2] if bz == 0 else norm1[..., 2]
-                grid = torch.stack((nx, ny, nz), dim=-1).view(b_sz, 1, 1, n_pts, 3)
+                grid = torch.stack((nx, ny, nz), dim=-1).view(b_grid, 1, 1, n_pts, 3)
                 s = F.grid_sample(
-                    c_pad, grid, mode="bilinear", padding_mode="border", align_corners=True
+                    c_in, grid, mode="bilinear", padding_mode="border", align_corners=True
                 ).view(b_sz, n_ch, n_pts)
                 acc.addcmul_((gxy * gz).unsqueeze(1), s)
+    if inside_mask is not None:
+        m = inside_mask.to(acc.dtype).unsqueeze(1)
+        if defaultvalue == 0.0:
+            acc = acc * m
+        else:
+            acc = acc * m + float(defaultvalue) * (1.0 - m)
+    if scales is not None:
+        sc_t = scales.to(device=acc.device, dtype=acc.dtype)
+        if sc_t.numel() == b_sz:
+            acc = acc * sc_t.view(b_sz, 1, 1)
+        else:
+            acc = acc * sc_t.view(b_sz, n_ch, 1)
     return acc
 
 
@@ -1132,6 +1211,22 @@ def _sample_field_itk(
     shape_t = torch.tensor(field.spatial_shape, dtype=field.dtype, device=field.device)
     half_span = 0.5 * (shape_t - 1.0)
     cidx = (coords_norm + 1.0) * half_span
+
+    if mode == "bspline":
+        c_pad = _bspline_prefilter_and_pad_5d(field.tensor)
+        sampled_b = _sample_bspline_padded_5d(
+            c_pad, cidx.unsqueeze(0), shape_t, check_inside=True, defaultvalue=defaultvalue
+        )
+        C = field.tensor.shape[1]
+        return sampled_b.view(C, -1).T.contiguous() if field.is_vector else sampled_b.view(-1)
+
+    if mode == "genericlabel" and not field.is_vector:
+        from .core.kernels import fused_genericlabel_8corner_3d
+
+        fast_gl = fused_genericlabel_8corner_3d(field.tensor[0, 0], cidx, defaultvalue=defaultvalue)
+        if fast_gl is not None:
+            return fast_gl
+
     inside = ((cidx >= -0.5 - 1e-5) & (cidx < (shape_t - 0.5) - 1e-5)).all(dim=-1)
 
     if mode == "nearest":
@@ -1141,17 +1236,7 @@ def _sample_field_itk(
         sampled = F.grid_sample(field.tensor, grid, mode="nearest", padding_mode="border", align_corners=True)
         C = field.tensor.shape[1]
         out = sampled.view(C, -1).T if field.is_vector else sampled.view(-1)
-    elif mode == "bspline":
-        c_pad = _bspline_prefilter_and_pad_5d(field.tensor)
-        sampled_b = _sample_bspline_padded_5d(c_pad, cidx.unsqueeze(0), shape_t)
-        C = field.tensor.shape[1]
-        out = sampled_b.view(C, -1).T if field.is_vector else sampled_b.view(-1)
     elif mode == "genericlabel" and not field.is_vector:
-        from .core.kernels import fused_genericlabel_8corner_3d
-
-        fast_gl = fused_genericlabel_8corner_3d(field.tensor[0, 0], cidx, defaultvalue=defaultvalue)
-        if fast_gl is not None:
-            return fast_gl
         c_clamped = torch.minimum(torch.maximum(cidx, torch.zeros_like(shape_t)), shape_t - 1.0)
         n_pts = c_clamped.shape[0]
         pt_chunk = 524288
@@ -1904,16 +1989,32 @@ def _auto_select_4d_batch_size(
     mov_vox = max(1, int(mov_shape_3d[0]) * int(mov_shape_3d[1]) * int(mov_shape_3d[2]))
     ref_vox = max(1, int(ref_shape_3d[0]) * int(ref_shape_3d[1]) * int(ref_shape_3d[2]))
     fixed_overhead = 0 if affine_grid_only else 24 * ref_vox
+    fused_gpu_bspline = False
+    if bspline and dev.type in ("mps", "cuda"):
+        from .core.kernels import has_cuda_nvrtc_backend, has_mps_shader_backend
+
+        fused_gpu_bspline = bool(has_mps_shader_backend(dev) or has_cuda_nvrtc_backend(dev))
 
     if per_volume_grid and bspline:
-        bytes_per_vol = int(1.25 * (8 * mov_vox + 64 * ref_vox))
-        max_batch_cap = 16
+        if fused_gpu_bspline and affine_grid_only:
+            bytes_per_vol = int(1.25 * (8 * mov_vox + 4 * ref_vox))
+            max_batch_cap = 64
+        elif fused_gpu_bspline:
+            bytes_per_vol = int(1.25 * (8 * mov_vox + 20 * ref_vox))
+            max_batch_cap = 32
+        else:
+            bytes_per_vol = int(1.25 * (8 * mov_vox + 64 * ref_vox))
+            max_batch_cap = 16
     elif per_volume_grid:
         bytes_per_vol = int(1.25 * (4 * mov_vox + (20 if affine_grid_only else 40) * ref_vox))
         max_batch_cap = 64
     elif bspline:
-        bytes_per_vol = int(1.25 * (8 * mov_vox + 16 * ref_vox))
-        max_batch_cap = 32
+        if fused_gpu_bspline:
+            bytes_per_vol = int(1.25 * (8 * mov_vox + 4 * ref_vox))
+            max_batch_cap = 64
+        else:
+            bytes_per_vol = int(1.25 * (8 * mov_vox + 16 * ref_vox))
+            max_batch_cap = 32
     else:
         # Shared 5D sampling grid across channels + input/output volume buffers
         bytes_per_vol = int(1.25 * (4 * mov_vox + 8 * ref_vox))
@@ -1994,20 +2095,21 @@ def _apply_timeseries_4d(
         shape_t = torch.tensor(mov_shape, dtype=torch.float32, device=dev)
         half_span = 0.5 * (shape_t - 1.0)
         cidx = (coords_norm + 1.0) * half_span
-        inside = ((cidx >= -0.5 - 1e-5) & (cidx < (shape_t - 0.5) - 1e-5)).all(dim=-1)
         cidx_shared: torch.Tensor | None = None
         grid: torch.Tensor | None = None
+        mask: torch.Tensor | None = None
         if mode == "bspline":
             cidx_shared = cidx.unsqueeze(0)
             del coords_norm, cidx
         else:
+            inside = ((cidx >= -0.5 - 1e-5) & (cidx < (shape_t - 0.5) - 1e-5)).all(dim=-1)
             if mode == "nearest":
                 cidx_nearest = torch.floor(cidx + 0.5 + 1e-5).clamp(min=torch.zeros_like(shape_t), max=shape_t - 1.0)
                 coords_norm = cidx_nearest / half_span.clamp(min=1e-6) - 1.0
             del cidx
             grid = coords_norm.view(1, 1, 1, -1, 3)
-        mask = inside.to(torch.float32).unsqueeze(0)  # (1, N_vox)
-        del inside
+            mask = inside.to(torch.float32).unsqueeze(0)  # (1, N_vox)
+            del inside
 
         chunk_vols = _auto_select_4d_batch_size(
             mov_shape, ref_shape, nvol, dev, per_volume_grid=False, bspline=(mode == "bspline")
@@ -2017,23 +2119,30 @@ def _apply_timeseries_4d(
             e_idx = min(nvol, s_idx + chunk_vols)
             c_len = e_idx - s_idx
             try:
-                t_cdhw = torch.from_numpy(vols_tzyx[s_idx:e_idx]).unsqueeze(0).to(device=dev, dtype=torch.float32)
                 if mode == "bspline":
                     assert cidx_shared is not None
-                    c_pad = _bspline_prefilter_and_pad_5d(t_cdhw)
-                    del t_cdhw
-                    sampled = _sample_bspline_padded_5d(c_pad, cidx_shared, shape_t).view(c_len, -1)
+                    t_bcdhw = torch.from_numpy(vols_tzyx[s_idx:e_idx]).unsqueeze(1).to(device=dev, dtype=torch.float32)
+                    c_pad = _bspline_prefilter_and_pad_5d(t_bcdhw)
+                    del t_bcdhw
+                    sampled = _sample_bspline_padded_5d(
+                        c_pad,
+                        cidx_shared,
+                        shape_t,
+                        check_inside=True,
+                        defaultvalue=defaultvalue,
+                    ).view(c_len, -1)
                     del c_pad
                 else:
-                    assert grid is not None
+                    assert grid is not None and mask is not None
+                    t_cdhw = torch.from_numpy(vols_tzyx[s_idx:e_idx]).unsqueeze(0).to(device=dev, dtype=torch.float32)
                     sampled = F.grid_sample(
                         t_cdhw, grid, mode=mode, padding_mode="border", align_corners=True
                     ).view(c_len, -1)
                     del t_cdhw
-                if defaultvalue == 0.0:
-                    sampled = sampled * mask
-                else:
-                    sampled = sampled * mask + float(defaultvalue) * (1.0 - mask)
+                    if defaultvalue == 0.0:
+                        sampled = sampled * mask
+                    else:
+                        sampled = sampled * mask + float(defaultvalue) * (1.0 - mask)
                 out_tzyx[s_idx:e_idx] = (
                     sampled.view(c_len, *ref_shape).permute(0, 3, 2, 1).contiguous().detach().cpu().numpy()
                 )
@@ -2053,7 +2162,8 @@ def _apply_timeseries_4d(
                         if cidx_shared is not None:
                             cidx_shared = cidx_shared.to(device=dev)
                         shape_t = shape_t.to(device=dev)
-                        mask = mask.to(device=dev)
+                        if mask is not None:
+                            mask = mask.to(device=dev)
                         chunk_vols = _auto_select_4d_batch_size(
                             mov_shape, ref_shape, nvol - s_idx, dev, per_volume_grid=False, bspline=(mode == "bspline")
                         )
@@ -2353,17 +2463,21 @@ def batch_apply_transforms(
         mode = "bilinear"
     elif interp_lower in ("nearestneighbor", "nearest"):
         mode = "nearest"
+    elif interp_lower in ("genericlabel", "multilabel"):
+        mode = "genericlabel"
+    elif interp_lower == "bspline":
+        mode = "bspline"
     else:
         mode = "fallback"
 
     can_fast_3d = (
         imagetype == 0
-        and mode in ("bilinear", "nearest")
+        and mode in ("bilinear", "nearest", "genericlabel", "bspline")
         and not hasattr(ants.apply_transforms, "_mock_name")
         and hasattr(ants, "is_image")
         and ants.is_image(fixed)
         and len(fixed.shape) == 3
-        and (int(fixed.shape[0]) * int(fixed.shape[1]) * int(fixed.shape[2])) <= (_MAX_GPU_CACHE_VOXELS * 4)
+        and (int(fixed.shape[0]) * int(fixed.shape[1]) * int(fixed.shape[2])) <= 67_108_864
     )
 
     if is_per_item_chains:
@@ -2474,6 +2588,23 @@ def batch_apply_transforms(
     del pts_moving
     max_ch = max(1, int(max_channels_per_pass))
 
+    def _upload_3d_zyx(m_img: Any) -> torch.Tensor:
+        mv = m_img.view() if hasattr(m_img, "view") else m_img.numpy()
+        if mv.flags["F_CONTIGUOUS"] and mv.dtype in (
+            np.float32,
+            np.float64,
+            np.int16,
+            np.int32,
+            np.uint8,
+            np.uint16,
+        ):
+            return torch.from_numpy(mv.T).to(device=dev, dtype=torch.float32).contiguous()
+        if mv.dtype == np.uint32:
+            mv_i64 = np.ascontiguousarray(mv.T, dtype=np.int64)
+            return torch.from_numpy(mv_i64).to(device=dev, dtype=torch.float32).contiguous()
+        raw_zyx = np.ascontiguousarray(np.transpose(mv, (2, 1, 0)), dtype=np.float32)
+        return torch.from_numpy(raw_zyx).to(device=dev, dtype=torch.float32)
+
     for grp_indices in geom_groups.values():
         rep_img = mov_seq[grp_indices[0]]
         mov_shape = tuple(int(s) for s in rep_img.shape[:3])
@@ -2489,6 +2620,66 @@ def batch_apply_transforms(
         shape_t = torch.tensor(mov_shape, dtype=torch.float32, device=dev)
         half_span = 0.5 * (shape_t - 1.0)
         cidx = (coords_norm + 1.0) * half_span
+
+        if mode == "genericlabel":
+            del coords_norm
+            from .core.kernels import fused_genericlabel_8corner_3d
+
+            inside_gl: torch.Tensor | None = None
+            for idx_m in grp_indices:
+                vol_zyx = _upload_3d_zyx(mov_seq[idx_m])
+                out_gl = fused_genericlabel_8corner_3d(vol_zyx, cidx, defaultvalue=defaultvalue)
+                if out_gl is None:
+                    if inside_gl is None:
+                        inside_gl = ((cidx >= -0.5 - 1e-5) & (cidx < (shape_t - 0.5) - 1e-5)).all(dim=-1)
+                    cf_tmp = ContinuousField.from_tensor(
+                        vol_zyx.unsqueeze(0).unsqueeze(0),
+                        spatial_shape=mov_shape,
+                        origin=tuple(float(x) for x in rep_img.origin[:3]),
+                        spacing=tuple(float(x) for x in rep_img.spacing[:3]),
+                        direction=np.asarray(rep_img.direction, dtype=np.float64)[:3, :3],
+                        is_vector=False,
+                    )
+                    out_gl = _sample_field_itk(cf_tmp, flat_coords, mode="genericlabel", defaultvalue=defaultvalue)
+                    del cf_tmp
+                del vol_zyx
+                s_c = out_gl.reshape(ref_shape)
+                del out_gl
+                if return_tensors:
+                    out_list[idx_m] = s_c.permute(2, 1, 0).contiguous().unsqueeze(0).unsqueeze(0)
+                else:
+                    out_list[idx_m] = fixed.new_image_like(
+                        s_c.detach().cpu().numpy().astype(np.float32, copy=False)
+                    )
+                del s_c
+            del cidx, inside_gl
+            continue
+
+        if mode == "bspline":
+            del coords_norm
+            cidx_b = cidx.unsqueeze(0)
+            del cidx
+            for c_start in range(0, len(grp_indices), max_ch):
+                c_ids = grp_indices[c_start : c_start + max_ch]
+                vol_b = torch.stack([_upload_3d_zyx(mov_seq[idx_m]) for idx_m in c_ids], dim=0).unsqueeze(1)
+                c_pad = _bspline_prefilter_and_pad_5d(vol_b)
+                del vol_b
+                sampled = _sample_bspline_padded_5d(
+                    c_pad, cidx_b, shape_t, check_inside=True, defaultvalue=defaultvalue
+                ).view(len(c_ids), -1)
+                del c_pad
+                for ci, idx_m in enumerate(c_ids):
+                    s_c = sampled[ci].reshape(ref_shape)
+                    if return_tensors:
+                        out_list[idx_m] = s_c.permute(2, 1, 0).contiguous().unsqueeze(0).unsqueeze(0)
+                    else:
+                        out_list[idx_m] = fixed.new_image_like(
+                            s_c.detach().cpu().numpy().astype(np.float32, copy=False)
+                        )
+                del sampled
+            del cidx_b
+            continue
+
         inside = ((cidx >= -0.5 - 1e-5) & (cidx < (shape_t - 0.5) - 1e-5)).all(dim=-1)
         if mode == "nearest":
             cidx_nearest = torch.floor(cidx + 0.5 + 1e-5).clamp(min=torch.zeros_like(shape_t), max=shape_t - 1.0)
@@ -2502,13 +2693,7 @@ def batch_apply_transforms(
 
         for c_start in range(0, len(grp_indices), max_ch):
             c_ids = grp_indices[c_start : c_start + max_ch]
-            ch_tensors = []
-            for idx_m in c_ids:
-                raw_m = np.ascontiguousarray(mov_seq[idx_m].numpy(), dtype=np.float32)
-                t_m = torch.from_numpy(raw_m).to(device=dev, dtype=torch.float32).permute(2, 1, 0).contiguous()
-                ch_tensors.append(t_m)
-            vol_pack = torch.stack(ch_tensors, dim=0).unsqueeze(0)  # (1, C, Z, Y, X)
-            del ch_tensors
+            vol_pack = torch.stack([_upload_3d_zyx(mov_seq[idx_m]) for idx_m in c_ids], dim=0).unsqueeze(0)
             sampled = F.grid_sample(
                 vol_pack, grid, mode=mode, padding_mode="border", align_corners=True
             ).view(len(c_ids), -1)
@@ -3466,10 +3651,23 @@ def resample_series(
                 )
                 lo_norm = torch.as_tensor(-1.0 - (0.5 + 1e-5) * inv_half_mov, dtype=torch.float32, device=dev)
                 hi_norm = torch.as_tensor(1.0 + (0.5 - 1e-5) * inv_half_mov, dtype=torch.float32, device=dev)
+                m_idx_t: torch.Tensor | None = None
             else:
                 theta_np = np.concatenate([a_cidx, t_cidx[..., None]], axis=-1)
                 lo_norm = shape_t
                 hi_norm = shape_t
+                if mode == "bspline":
+                    inv_half_ref = 1.0 / half_ref
+                    m_idx_np = np.concatenate(
+                        [
+                            a_cidx * inv_half_ref[None, None, :],
+                            (t_cidx - a_cidx.sum(axis=-1))[..., None],
+                        ],
+                        axis=-1,
+                    )
+                    m_idx_t = torch.as_tensor(m_idx_np, dtype=torch.float32, device=dev)
+                else:
+                    m_idx_t = None
             theta_t = torch.as_tensor(theta_np, dtype=torch.float32, device=dev)
             batch_sz = _auto_select_4d_batch_size(
                 mov_shape,
@@ -3481,6 +3679,8 @@ def resample_series(
                 affine_grid_only=True,
             )
             rz, ry, rx = ref_shape[2], ref_shape[1], ref_shape[0]
+            from .core.kernels import fused_bspline_sample_affine_3d
+
             s_idx = 0
             while s_idx < nvol:
                 e_idx = min(nvol, s_idx + batch_sz)
@@ -3489,43 +3689,61 @@ def resample_series(
                     t_vols_b = torch.from_numpy(vols_tzyx[s_idx:e_idx]).unsqueeze(1).to(
                         device=dev, dtype=torch.float32
                     )
-                    grid_or_cidx = F.affine_grid(
-                        theta_t[s_idx:e_idx], [b_len, 1, rz, ry, rx], align_corners=True
-                    )
-                    if mode == "bilinear":
-                        inside = ((grid_or_cidx >= lo_norm) & (grid_or_cidx < hi_norm)).all(dim=-1)
-                        sampled = F.grid_sample(
-                            t_vols_b,
-                            grid_or_cidx,
-                            mode="bilinear",
-                            padding_mode="border",
-                            align_corners=True,
-                        ).squeeze(1)
-                        del t_vols_b, grid_or_cidx
-                    elif mode == "bspline":
-                        inside = ((grid_or_cidx >= -0.5 - 1e-5) & (grid_or_cidx < (shape_t - 0.5) - 1e-5)).all(dim=-1)
+                    if mode == "bspline" and m_idx_t is not None:
                         c_pad = _bspline_prefilter_and_pad_5d(t_vols_b)
                         del t_vols_b
+                        fast_aff = fused_bspline_sample_affine_3d(
+                            c_pad,
+                            m_idx_t[s_idx:e_idx],
+                            ref_shape,
+                            mov_shape,
+                            defaultvalue=0.0,
+                            scales=jac_motion_t[s_idx:e_idx],
+                        )
+                        if fast_aff is not None:
+                            del c_pad
+                            out_tzyx[s_idx:e_idx] = fast_aff.detach().cpu().numpy()
+                            del fast_aff
+                            s_idx = e_idx
+                            continue
+                        grid_or_cidx = F.affine_grid(
+                            theta_t[s_idx:e_idx], [b_len, 1, rz, ry, rx], align_corners=True
+                        )
+                        inside = ((grid_or_cidx >= -0.5 - 1e-5) & (grid_or_cidx < (shape_t - 0.5) - 1e-5)).all(dim=-1)
                         sampled = _sample_bspline_padded_5d(
                             c_pad, grid_or_cidx.view(b_len, n_vox, 3), shape_t
                         ).view(b_len, rz, ry, rx)
                         del c_pad, grid_or_cidx
                     else:
-                        inside = ((grid_or_cidx >= -0.5 - 1e-5) & (grid_or_cidx < (shape_t - 0.5) - 1e-5)).all(dim=-1)
-                        cidx_nearest = torch.floor(grid_or_cidx + 0.5 + 1e-5).clamp(
-                            min=torch.zeros_like(shape_t), max=shape_t - 1.0
+                        grid_or_cidx = F.affine_grid(
+                            theta_t[s_idx:e_idx], [b_len, 1, rz, ry, rx], align_corners=True
                         )
-                        del grid_or_cidx
-                        grid_n = cidx_nearest / half_span.clamp(min=1e-6) - 1.0
-                        del cidx_nearest
-                        sampled = F.grid_sample(
-                            t_vols_b,
-                            grid_n,
-                            mode="nearest",
-                            padding_mode="border",
-                            align_corners=True,
-                        ).squeeze(1)
-                        del t_vols_b, grid_n
+                        if mode == "bilinear":
+                            inside = ((grid_or_cidx >= lo_norm) & (grid_or_cidx < hi_norm)).all(dim=-1)
+                            sampled = F.grid_sample(
+                                t_vols_b,
+                                grid_or_cidx,
+                                mode="bilinear",
+                                padding_mode="border",
+                                align_corners=True,
+                            ).squeeze(1)
+                            del t_vols_b, grid_or_cidx
+                        else:
+                            inside = ((grid_or_cidx >= -0.5 - 1e-5) & (grid_or_cidx < (shape_t - 0.5) - 1e-5)).all(dim=-1)
+                            cidx_nearest = torch.floor(grid_or_cidx + 0.5 + 1e-5).clamp(
+                                min=torch.zeros_like(shape_t), max=shape_t - 1.0
+                            )
+                            del grid_or_cidx
+                            grid_n = cidx_nearest / half_span.clamp(min=1e-6) - 1.0
+                            del cidx_nearest
+                            sampled = F.grid_sample(
+                                t_vols_b,
+                                grid_n,
+                                mode="nearest",
+                                padding_mode="border",
+                                align_corners=True,
+                            ).squeeze(1)
+                            del t_vols_b, grid_n
                     sampled = sampled * inside.to(torch.float32)
                     del inside
                     sampled = sampled * jac_motion_t[s_idx:e_idx].to(sampled.device).view(b_len, 1, 1, 1)
@@ -3543,6 +3761,8 @@ def resample_series(
                         if dev != host_dev:
                             dev = host_dev
                             theta_t = theta_t.to(device=dev)
+                            if m_idx_t is not None:
+                                m_idx_t = m_idx_t.to(device=dev)
                             shape_t = shape_t.to(device=dev)
                             half_span = half_span.to(device=dev)
                             lo_norm = lo_norm.to(device=dev)
@@ -3615,14 +3835,23 @@ def resample_series(
                     coords_norm = physical_to_normalized(pts_b, M_norm, b_norm)
                     del pts_b
                     cidx = (coords_norm + 1.0) * half_span
-                    inside = ((cidx >= -0.5 - 1e-5) & (cidx < (shape_t - 0.5) - 1e-5)).all(dim=-1)
                     if mode == "bspline":
                         del coords_norm
                         c_pad = _bspline_prefilter_and_pad_5d(t_vols_b)
                         del t_vols_b
-                        sampled = _sample_bspline_padded_5d(c_pad, cidx, shape_t).view(b_len, n_vox)
+                        sampled = _sample_bspline_padded_5d(
+                            c_pad,
+                            cidx,
+                            shape_t,
+                            check_inside=True,
+                            defaultvalue=0.0,
+                            scales=jac_motion_t[s_idx:e_idx],
+                        ).view(b_len, n_vox)
                         del c_pad, cidx
+                        if jac_t is not None:
+                            sampled = sampled * jac_t.unsqueeze(0)
                     else:
+                        inside = ((cidx >= -0.5 - 1e-5) & (cidx < (shape_t - 0.5) - 1e-5)).all(dim=-1)
                         if mode == "nearest":
                             cidx_nearest = torch.floor(cidx + 0.5 + 1e-5).clamp(
                                 min=torch.zeros_like(shape_t), max=shape_t - 1.0
@@ -3637,11 +3866,11 @@ def resample_series(
                             align_corners=True,
                         ).view(b_len, n_vox)
                         del t_vols_b, coords_norm
-                    sampled = sampled * inside.to(torch.float32)
-                    del inside
-                    if jac_t is not None:
-                        sampled = sampled * jac_t.unsqueeze(0)
-                    sampled = sampled * jac_motion_t[s_idx:e_idx].to(sampled.device).unsqueeze(1)
+                        sampled = sampled * inside.to(torch.float32)
+                        del inside
+                        if jac_t is not None:
+                            sampled = sampled * jac_t.unsqueeze(0)
+                        sampled = sampled * jac_motion_t[s_idx:e_idx].to(sampled.device).unsqueeze(1)
                     out_tzyx[s_idx:e_idx] = (
                         sampled.view(b_len, *ref_shape).permute(0, 3, 2, 1).contiguous().detach().cpu().numpy()
                     )

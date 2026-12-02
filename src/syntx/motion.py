@@ -348,6 +348,174 @@ def _extract_rigid_parameters(
     raise ValueError(f"Unsupported spatial dimensionality {dim}. Expected 2 or 3.")
 
 
+def _extract_rigid_parameters_from_element(
+    el: Any,
+    dim: int,
+    default_center: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Extract rigid parameters & homogeneous matrix from an in-memory ``TransformElement``
+    without touching disk, falling back to ``ants.read_transform`` only if unmaterialized."""
+    if getattr(el, "kind", None) == "identity":
+        return (
+            np.zeros(dim, dtype=np.float64),
+            np.zeros(1 if dim == 2 else 3, dtype=np.float64),
+            np.eye(dim + 1, dtype=np.float64),
+        )
+    mat = getattr(el, "matrix", None)
+    off = getattr(el, "offset", None)
+    if mat is not None and off is not None:
+        m_arr = np.asarray(mat, dtype=np.float64)
+        b_arr = np.asarray(off, dtype=np.float64).reshape(-1)
+        if getattr(el, "invert", False):
+            m_step = np.linalg.inv(m_arr)
+            b_step = -m_step @ b_arr
+        else:
+            m_step = m_arr
+            b_step = b_arr
+        ctr = getattr(el, "center", None)
+        if ctr is not None:
+            c = np.asarray(ctr, dtype=np.float64)[:dim]
+        elif default_center is not None:
+            c = np.asarray(default_center, dtype=np.float64)[:dim]
+        else:
+            c = np.zeros(dim, dtype=np.float64)
+        t_c = b_step - c + m_step @ c
+        return _extract_rigid_parameters_from_matrix(m_step, t_c, c, dim)
+    return _extract_rigid_parameters(ants.read_transform(el.path), dim)
+
+
+def _temporal_mean_nd(arr: np.ndarray, indices: Optional[np.ndarray] = None) -> np.ndarray:
+    """Fast C-contiguous chunked float64 temporal mean along axis=-1 for ANTs Fortran-contiguous arrays."""
+    sp = arr.shape[:-1]
+    t_len = int(arr.shape[-1])
+    if t_len == 0:
+        return np.zeros(sp, dtype=np.float64)
+    if arr.flags["F_CONTIGUOUS"] and arr.dtype in (
+        np.float32,
+        np.float64,
+        np.int16,
+        np.int32,
+        np.uint8,
+        np.uint16,
+    ):
+        import torch
+
+        t_flat = arr.T.reshape(t_len, -1)
+        acc = torch.zeros((t_flat.shape[1],), dtype=torch.float64)
+        if indices is None:
+            n_t = t_len
+            for s in range(0, t_len, 128):
+                acc.add_(torch.from_numpy(t_flat[s : min(t_len, s + 128)]).to(torch.float64).sum(dim=0))
+        else:
+            idx_arr = np.asarray(indices, dtype=np.intp).reshape(-1)
+            n_t = int(idx_arr.size)
+            if n_t == 0:
+                return np.zeros(sp, dtype=np.float64)
+            for s in range(0, n_t, 128):
+                sub = np.ascontiguousarray(t_flat[idx_arr[s : min(n_t, s + 128)]])
+                acc.add_(torch.from_numpy(sub).to(torch.float64).sum(dim=0))
+        return (acc / float(n_t)).numpy().reshape(sp[::-1]).T
+    src = arr if indices is None else arr[..., indices]
+    return np.mean(src, axis=-1, dtype=np.float64)
+
+
+def _series_dvars_var_mean(
+    arr: np.ndarray,
+    *,
+    mask_dvars: Optional[np.ndarray] = None,
+    mask_var: Optional[np.ndarray] = None,
+    reference_intensity: Optional[float] = None,
+    pre_mean: Optional[np.ndarray] = None,
+    need_mean: bool = False,
+) -> Tuple[Optional[np.ndarray], np.ndarray, np.ndarray, float]:
+    """Single-pass C-contiguous temporal mean, DVARS, and mean temporal variance along axis=-1.
+    Eliminates 6 multi-GiB Fortran-strided passes over 4-D BOLD / DWI series."""
+    sp = arr.shape[:-1]
+    t_len = int(arr.shape[-1])
+    dvars = np.zeros(t_len, dtype=np.float64)
+
+    mean_vol = pre_mean
+    if mean_vol is None and (need_mean or mask_dvars is None or mask_var is not None):
+        mean_vol = _temporal_mean_nd(arr)
+
+    if mask_dvars is None:
+        assert mean_vol is not None
+        md = mean_vol > (0.05 * np.max(mean_vol))
+        if not np.any(md):
+            md = np.ones(sp, dtype=bool)
+    else:
+        md = np.asarray(mask_dvars) > 0
+        if not np.any(md):
+            md = np.ones(sp, dtype=bool)
+
+    if t_len <= 1:
+        return mean_vol, md, dvars, 0.0
+
+    if arr.flags["F_CONTIGUOUS"] and arr.dtype in (
+        np.float32,
+        np.float64,
+        np.int16,
+        np.int32,
+        np.uint8,
+        np.uint16,
+    ):
+        import torch
+
+        t_flat = arr.T.reshape(t_len, -1)
+        dv_idx = torch.from_numpy(np.flatnonzero(np.ascontiguousarray(md.T).reshape(-1)))
+        var_idx: Optional[torch.Tensor] = None
+        mu_var: Optional[torch.Tensor] = None
+        var_acc: Optional[torch.Tensor] = None
+        if mask_var is not None:
+            mv = md if (mask_var is md) else (np.asarray(mask_var) > 0)
+            var_idx = (
+                dv_idx
+                if (mv is md)
+                else torch.from_numpy(np.flatnonzero(np.ascontiguousarray(mv.T).reshape(-1)))
+            )
+            if int(var_idx.numel()) > 0:
+                assert mean_vol is not None
+                mean_c = np.ascontiguousarray(mean_vol.T, dtype=np.float64).reshape(-1)
+                mu_var = torch.from_numpy(mean_c).index_select(0, var_idx).unsqueeze(0)
+                var_acc = torch.zeros((int(var_idx.numel()),), dtype=torch.float64)
+
+        dv_sq = np.zeros(t_len - 1, dtype=np.float64)
+        prev_dv: Optional[torch.Tensor] = None
+        for s in range(0, t_len, 128):
+            e = min(t_len, s + 128)
+            blk = torch.from_numpy(t_flat[s:e])
+            blk_dv = blk.index_select(1, dv_idx).to(torch.float64)
+            if prev_dv is not None:
+                d0 = blk_dv[0] - prev_dv
+                dv_sq[s - 1] = float((d0 * d0).sum().item())
+            if e - s > 1:
+                df = blk_dv[1:] - blk_dv[:-1]
+                dv_sq[s : e - 1] = (df * df).sum(dim=1).numpy()
+            prev_dv = blk_dv[-1]
+            if var_acc is not None and var_idx is not None and mu_var is not None:
+                blk_v = blk_dv if (var_idx is dv_idx) else blk.index_select(1, var_idx).to(torch.float64)
+                dv_c = blk_v - mu_var
+                var_acc.add_((dv_c * dv_c).sum(dim=0))
+
+        dvars[1:] = np.sqrt(dv_sq / max(1, int(dv_idx.numel())))
+        if reference_intensity is not None and reference_intensity > 0:
+            dvars = dvars / reference_intensity
+        var_val = float((var_acc / float(t_len)).mean().item()) if var_acc is not None else 0.0
+        return mean_vol, md, dvars, var_val
+
+    diff_mask = np.diff(arr[md], axis=-1)
+    n_fg = max(1, int(diff_mask.shape[0]))
+    dvars[1:] = np.sqrt(np.einsum("vt,vt->t", diff_mask, diff_mask, dtype=np.float64) / n_fg)
+    if reference_intensity is not None and reference_intensity > 0:
+        dvars = dvars / reference_intensity
+    var_val = 0.0
+    if mask_var is not None:
+        mv = np.asarray(mask_var) > 0
+        if np.any(mv):
+            var_val = float(np.mean(np.var(arr[mv], axis=-1)))
+    return mean_vol, md, dvars, var_val
+
+
 def jenkinson_framewise_displacement(
     homogeneous_matrices: List[np.ndarray],
     radius: float = 50.0,
@@ -653,22 +821,15 @@ def calculate_dvars(
 
     if mask is not None:
         if isinstance(mask, ants.ANTsImage):
-            mask_arr = (mask.view() if hasattr(mask, "view") else mask.numpy()) > 0
+            mask_in = (mask.view() if hasattr(mask, "view") else mask.numpy()) > 0
         else:
-            mask_arr = np.asarray(mask) > 0
+            mask_in = np.asarray(mask) > 0
     else:
-        mean_vol = np.mean(arr, axis=-1)
-        thresh = 0.05 * np.max(mean_vol)
-        mask_arr = mean_vol > thresh
+        mask_in = None
 
-    if not np.any(mask_arr):
-        mask_arr = np.ones(arr.shape[:-1], dtype=bool)
-
-    diff_mask = np.diff(arr[mask_arr], axis=-1)  # shape: (num_voxels, num_frames - 1)
-    n_fg = max(1, int(diff_mask.shape[0]))
-    dvars[1:] = np.sqrt(np.einsum("vt,vt->t", diff_mask, diff_mask, dtype=np.float64) / n_fg)
-    if reference_intensity is not None and reference_intensity > 0:
-        dvars = dvars / reference_intensity
+    _, _, dvars, _ = _series_dvars_var_mean(
+        arr, mask_dvars=mask_in, reference_intensity=reference_intensity
+    )
     return dvars
 
 
@@ -710,6 +871,7 @@ def motion_correction(
     debias_sagittal_nyquist: bool = False,
     slice_axis=None,
     sidecar=None,
+    write_transforms: bool = True,
     **kwargs: Any,
 ) -> MotionCorrectionResult:
     """
@@ -965,20 +1127,23 @@ def motion_correction(
             _frames_cache[0] = [frame0] + [ants.slice_image(image, axis=dim - 1, idx=t) for t in range(1, num_frames)]
         return _frames_cache[0]
 
-    # Setup directory for transform output files
-    if outprefix is None:
+    # Setup directory for transform output files (skipped when write_transforms=False unless backend='ants')
+    if outprefix is not None:
+        run_prefix = outprefix
+    elif write_transforms or backend == "ants":
         temp_dir = tempfile.mkdtemp(prefix="syntx_moco_")
         run_prefix = os.path.join(temp_dir, "moco")
     else:
-        run_prefix = outprefix
+        run_prefix = "<memory>/moco"
 
     # 3. Determine reference image
     ref_idx: Optional[int] = None
     per_frame_refs = None
+    raw_mean_vol: Optional[np.ndarray] = None
     if isinstance(reference, str):
         if reference.lower() == "mean":
-            mean_data = np.mean(img_arr, axis=-1)
-            ref_img = ants.new_image_like(frame0, mean_data.astype(frame0.dtype))
+            raw_mean_vol = _temporal_mean_nd(img_arr)
+            ref_img = ants.new_image_like(frame0, raw_mean_vol.astype(frame0.dtype))
         elif reference.lower() == "bilateral":
             from .motion_reference import build_bilateral_window_references
 
@@ -1175,6 +1340,7 @@ def motion_correction(
                         pe_b0_split=bool(kwargs.get("pe_b0_split", False)),
                         slice_axis=slice_axis_vox,
                         _moving_zyx=mov_zyx_arg,
+                        write_transforms=write_transforms,
                     )
                     if pe_batch is not None:
                         poses_b = pe_batch.get("_poses")
@@ -1233,35 +1399,66 @@ def motion_correction(
 
             pe_frames["_in_mem_poses"] = in_mem_poses
             chains_pass: List[Optional[TransformChain]] = []
+            full_chains_pass: List[TransformChain] = []
             vol_scales = np.ones(num_frames, dtype=np.float64)
             for t in range(num_frames):
                 frame_prefix = f"{run_prefix}_{pass_tag}vol{t:04d}_"
                 if current_ref_idx is not None and t == current_ref_idx:
                     id_tx_path = f"{frame_prefix}IdentityAffine.mat"
-                    tx_obj = _create_identity_transform(spatial_dim, id_tx_path)
+                    if write_transforms:
+                        tx_obj = _create_identity_transform(spatial_dim, id_tx_path)
+                        trans, rot, T_h = _extract_rigid_parameters(tx_obj, spatial_dim)
+                    else:
+                        trans = np.zeros(spatial_dim, dtype=np.float64)
+                        rot = np.zeros(1 if spatial_dim == 2 else 3, dtype=np.float64)
+                        T_h = np.eye(spatial_dim + 1, dtype=np.float64)
                     fwd_tx = [id_tx_path]
                     inv_tx = [id_tx_path]
                     chains_pass.append(None)
-                    trans, rot, T_h = _extract_rigid_parameters(tx_obj, spatial_dim)
+                    full_chains_pass.append(
+                        TransformChain(
+                            [
+                                TransformElement.from_affine(
+                                    np.eye(spatial_dim),
+                                    np.zeros(spatial_dim),
+                                    kind="identity",
+                                    path=id_tx_path,
+                                    center=np.zeros(spatial_dim),
+                                )
+                            ]
+                        )
+                    )
                 elif t in in_mem_poses:
                     fwd_tx, inv_tx = batched_results[t]
                     mp_t = in_mem_poses[t]
                     R_t, t_t, com_t = mp_t["R"], mp_t["t"], mp_t["com"]
                     b_rig = t_t + com_t - R_t @ com_t
-                    elems = [TransformElement.from_affine(R_t, b_rig, invert=False, kind="affine", path=fwd_tx[0])]
+                    elems = [
+                        TransformElement.from_affine(
+                            R_t, b_rig, invert=False, kind="affine", path=fwd_tx[0], center=com_t
+                        )
+                    ]
                     if mp_t["has_eddy"] and len(fwd_tx) > 1:
                         p_e, a_e = mp_t["p"], mp_t["a"]
                         M_e = np.eye(3, dtype=np.float64) + np.outer(p_e, a_e[1:4])
                         t_e = p_e * a_e[0]
                         b_e = t_e + com_t - M_e @ com_t
-                        elems.append(TransformElement.from_affine(M_e, b_e, invert=False, kind="affine", path=fwd_tx[1]))
-                    chains_pass.append(TransformChain(elems))
+                        elems.append(
+                            TransformElement.from_affine(
+                                M_e, b_e, invert=False, kind="affine", path=fwd_tx[1], center=com_t
+                            )
+                        )
+                    ch_t = TransformChain(elems)
+                    chains_pass.append(ch_t)
+                    full_chains_pass.append(ch_t)
                     if t in pe_frames["jacobian"]:
                         vol_scales[t] = float(pe_frames["jacobian"][t])
                     trans, rot, T_h = _extract_rigid_parameters_from_matrix(R_t, t_t, com_t, spatial_dim)
                 else:
                     fwd_tx, inv_tx = batched_results[t]
-                    chains_pass.append(TransformChain.from_paths(fwd_tx))
+                    ch_t = TransformChain.from_paths(fwd_tx)
+                    chains_pass.append(ch_t)
+                    full_chains_pass.append(ch_t)
                     if t in pe_frames["jacobian"]:
                         vol_scales[t] = float(pe_frames["jacobian"][t])
                     # the rigid pose is the chain's rigid file, found by name (an eddy PE-affine, when present, follows it)
@@ -1284,8 +1481,11 @@ def motion_correction(
                 device=motion_device,
                 volume_scales=vol_scales,
             )
-            return corrected_4d, fwd_tx_all, inv_tx_all, params_all, homog_all
+            return corrected_4d, fwd_tx_all, inv_tx_all, params_all, homog_all, full_chains_pass
 
+        from .transforms import TransformChain as _TChain, TransformElement as _TElem
+
+        full_chains_loop: List[_TChain] = []
         frames_seq = _get_frames()
         for t in range(num_frames):
             frame_t = frames_seq[t]
@@ -1295,11 +1495,29 @@ def motion_correction(
             if current_ref_idx is not None and t == current_ref_idx:
                 # Identity transform
                 id_tx_path = f"{frame_prefix}IdentityAffine.mat"
-                tx_obj = _create_identity_transform(spatial_dim, id_tx_path)
+                if write_transforms or backend == "ants":
+                    tx_obj = _create_identity_transform(spatial_dim, id_tx_path)
+                    trans, rot, T_h = _extract_rigid_parameters(tx_obj, spatial_dim)
+                else:
+                    trans = np.zeros(spatial_dim, dtype=np.float64)
+                    rot = np.zeros(1 if spatial_dim == 2 else 3, dtype=np.float64)
+                    T_h = np.eye(spatial_dim + 1, dtype=np.float64)
                 fwd_tx = [id_tx_path]
                 inv_tx = [id_tx_path]
                 warped_t = frame_t.clone()
-                trans, rot, T_h = _extract_rigid_parameters(tx_obj, spatial_dim)
+                full_chains_loop.append(
+                    _TChain(
+                        [
+                            _TElem.from_affine(
+                                np.eye(spatial_dim),
+                                np.zeros(spatial_dim),
+                                kind="identity",
+                                path=id_tx_path,
+                                center=np.zeros(spatial_dim),
+                            )
+                        ]
+                    )
+                )
             else:
                 reg_args = dict(kwargs)
 
@@ -1322,6 +1540,7 @@ def motion_correction(
                     affine_mode = "auto"
                     solver_dof = "affine" if type_of_transform == "Affine" else "rigid"
                     reg_args.setdefault("dof", solver_dof)
+                    reg_args.setdefault("write_transforms", write_transforms)
                     reg = robust_affine(
                         fixed=current_ref,
                         moving=frame_t,
@@ -1332,23 +1551,28 @@ def motion_correction(
 
                 fwd_tx = reg["fwdtransforms"]
                 inv_tx = reg["invtransforms"]
+                ch_reg = reg.get("fwd_chain") if isinstance(reg, dict) else None
 
                 # Resample frame with specified interpolator if needed
-                if interpolator != "linear" or "warpedmovout" not in reg:
+                if interpolator != "linear" or "warpedmovout" not in reg or reg["warpedmovout"] is None:
                     from .transforms import apply_transforms as _apply_transforms
                     warped_t = _apply_transforms(
                         fixed=current_ref,
                         moving=frame_t,
-                        transformlist=fwd_tx,
+                        transformlist=ch_reg if ch_reg is not None else fwd_tx,
                         interpolator=interpolator,
                         device=motion_device,
                     )
                 else:
                     warped_t = reg["warpedmovout"]
 
-                # Extract motion parameters from the primary forward affine transform
-                tx_obj = ants.read_transform(fwd_tx[0])
-                trans, rot, T_h = _extract_rigid_parameters(tx_obj, spatial_dim)
+                if ch_reg is not None and len(ch_reg.elements) > 0:
+                    full_chains_loop.append(ch_reg)
+                    trans, rot, T_h = _extract_rigid_parameters_from_element(ch_reg.elements[0], spatial_dim)
+                else:
+                    full_chains_loop.append(_TChain.from_paths(fwd_tx))
+                    tx_obj = ants.read_transform(fwd_tx[0])
+                    trans, rot, T_h = _extract_rigid_parameters(tx_obj, spatial_dim)
 
             corrected_vols.append(warped_t)
             fwd_tx_all.append(fwd_tx)
@@ -1362,11 +1586,11 @@ def motion_correction(
             if verbose:
                 print(f"[syntx.motion] Frame {t + 1}/{num_frames} aligned.")
 
-        return corrected_vols, fwd_tx_all, inv_tx_all, params_all, homog_all
+        return corrected_vols, fwd_tx_all, inv_tx_all, params_all, homog_all, full_chains_loop
 
     # 5. Execute registration pass(es)
     pass1_tag = "p1_" if two_pass else ""
-    corrected_frames, fwd_transforms, inv_transforms, raw_params, homog_matrices = _run_pass(
+    corrected_frames, fwd_transforms, inv_transforms, raw_params, homog_matrices, transform_chains = _run_pass(
         ref_img, ref_idx, pass1_tag
     )
 
@@ -1374,11 +1598,11 @@ def motion_correction(
         # Pass 2: compute sharp mean from Pass 1 corrected images
         if isinstance(corrected_frames, ants.ANTsImage):
             c_view = corrected_frames.view() if hasattr(corrected_frames, "view") else corrected_frames.numpy()
-            pass1_mean = np.mean(c_view, axis=-1)
+            pass1_mean = _temporal_mean_nd(c_view)
         else:
             pass1_mean = np.mean([f.view() if hasattr(f, "view") else f.numpy() for f in corrected_frames], axis=0)
         ref_img = ants.new_image_like(frame0, pass1_mean.astype(frame0.dtype))
-        corrected_frames, fwd_transforms, inv_transforms, raw_params, homog_matrices = _run_pass(
+        corrected_frames, fwd_transforms, inv_transforms, raw_params, homog_matrices, transform_chains = _run_pass(
             ref_img, None, "p2_"
         )
 
@@ -1421,18 +1645,40 @@ def motion_correction(
 
     if mask is not None:
         mask_arr = (mask.view() if hasattr(mask, "view") else mask.numpy()) > 0 if isinstance(mask, ants.ANTsImage) else np.asarray(mask) > 0
-        dvars_pre = calculate_dvars(img_arr, mask=mask_arr, reference_intensity=dvars_reference_intensity)
-        dvars_post = calculate_dvars(corr_arr, mask=mask_arr, reference_intensity=dvars_reference_intensity)
+        _, mask_arr, dvars_pre, var_pre = _series_dvars_var_mean(
+            img_arr,
+            mask_dvars=mask_arr,
+            mask_var=mask_arr,
+            reference_intensity=dvars_reference_intensity,
+            pre_mean=raw_mean_vol,
+        )
+        corr_mean_vol, _, dvars_post, var_post = _series_dvars_var_mean(
+            corr_arr,
+            mask_dvars=mask_arr,
+            mask_var=mask_arr,
+            reference_intensity=dvars_reference_intensity,
+            need_mean=True,
+        )
     else:
-        mean_v = np.mean(img_arr, axis=-1)
+        mean_v = raw_mean_vol if raw_mean_vol is not None else _temporal_mean_nd(img_arr)
         mask_arr = mean_v > (0.05 * np.max(mean_v))
         if not np.any(mask_arr):
             mask_arr = np.ones(img_arr.shape[:-1], dtype=bool)
-        dvars_pre = calculate_dvars(img_arr, mask=mask_arr, reference_intensity=dvars_reference_intensity)
-        dvars_post = calculate_dvars(corr_arr, mask=None, reference_intensity=dvars_reference_intensity)
-
-    var_pre = float(np.mean(np.var(img_arr[mask_arr], axis=-1)))
-    var_post = float(np.mean(np.var(corr_arr[mask_arr], axis=-1)))
+        _, _, dvars_pre, var_pre = _series_dvars_var_mean(
+            img_arr,
+            mask_dvars=mask_arr,
+            mask_var=mask_arr,
+            reference_intensity=dvars_reference_intensity,
+            pre_mean=mean_v,
+        )
+        corr_mean_vol, _, dvars_post, var_post = _series_dvars_var_mean(
+            corr_arr,
+            mask_dvars=None,
+            mask_var=mask_arr,
+            reference_intensity=dvars_reference_intensity,
+            need_mean=True,
+        )
+    mean_corrected_img = ants.new_image_like(ref_img, corr_mean_vol.astype(ref_img.dtype))
     var_reduction = (1.0 - var_post / (var_pre + 1e-12)) * 100.0 if var_pre > 0 else 0.0
 
     mean_dvars_pre = float(np.mean(dvars_pre[1:])) if num_frames > 1 else 0.0
@@ -1465,6 +1711,8 @@ def motion_correction(
     a_full = np.stack([pe_frames["a"].get(t, np.zeros(4)) for t in range(num_frames)]) if pe_frames["a"] else None
     result = MotionCorrectionResult({
         "motion_corrected": motion_corrected,
+        "mean_corrected": mean_corrected_img,
+        "transform_chains": transform_chains,
         "transforms": transforms_collection,
         "fwdtransforms": fwd_transforms,
         "invtransforms": inv_transforms,

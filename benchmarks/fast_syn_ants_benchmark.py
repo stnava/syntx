@@ -85,7 +85,7 @@ from syntx.transforms import (
 from syntx.transforms import (
     create_jacobian_determinant_image,
 )
-from syntx.viz import render_label_overlay_figure, render_standard_4panel
+from syntx.viz import render_label_overlay_figure, render_registration_qc
 
 matplotlib.use("Agg")
 
@@ -1360,7 +1360,7 @@ def _render_report_figures(
             origin=fi.origin,
             direction=fi.direction,
         )
-        render_standard_4panel(
+        render_registration_qc(
             fixed=fi,
             warped=warped,
             warp=fwd_warp,
@@ -1368,6 +1368,7 @@ def _render_report_figures(
             inv_err_map=ice["error_map"],
             moving=mi,
             slice_axis=2,
+            n_panels=4,
             show_header=True,
             theme="light",
             lncc_val=rec["lncc_similarity"],

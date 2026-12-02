@@ -1,10 +1,25 @@
 # Tracking Summary
-current phase: v6.55.0 (`R63`: Two-Round Tier-1 & Tier-2 Dual-Backend MPS/CUDA Optimization Wave — Fused Spectral Continuum/Helmholtz, Fused 3-D Inverse Residual+FP, 64-Thread Parzen MI, Exact `q64` Deterministic Scatter-Add & Sparse DD Stencil/Chord/Hinge-LSE, Fused SyN CFL+In-Bounds, Safe 40 mm Clearance Auto-Crop, Batched `batch_syn`/`template`, Fused Wang Empirical-Bayes Packed Cholesky + Zero-Copy `joint_label_fusion_multi`, and Batched `B=2` Shooting / Keyframe `TVF` & `SyNGS` Exact LNCC)
+current phase: v6.56.0 (`R64`: Downstream 4-D Motion & Time-Series Acceleration — Fused Metal/CUDA 3-D Cubic B-Spline Sampling, `67.1M`-Voxel GPU `genericLabel` & `bSpline` `batch_apply_transforms`, Zero-Copy `ContinuousField.__init__`, Single-Pass C-Contiguous Temporal Mean/DVARS/Variance, and Zero-Disk `write_transforms=False` Motion Chains)
 next WP: downstream cohort deployment & cross-device validation
 blockers: none
-active work: none (`R63` complete, v6.55.0 released 2026-12-01)
+active work: none (`R64` released as `v6.56.0`, 2026-12-02)
 device: Apple Silicon MPS / NVIDIA CUDA NVRTC / CPU
-last updated: 2026-12-01
+last updated: 2026-12-02
+
+---
+
+## R64 (Downstream 4-D Time-Series & Motion Acceleration — Fused 3-D Cubic B-Spline GPU Kernels, `67.1M`-Voxel GPU `genericLabel`/`bSpline` Batching, Zero-Copy `ContinuousField`, Single-Pass C-Contiguous DVARS/Variance, and Zero-Disk `write_transforms=False` Chains; v6.56.0, 2026-12-02)
+- **Fused 3-D Cubic B-Spline Metal MPS + CUDA NVRTC Kernels (`src/syntx/core/kernels.py`, `src/syntx/transforms.py`)**:
+  - Added `bspline_sample_cidx_3d` and `bspline_sample_affine_3d` (host wrappers `fused_bspline_sample_cidx_3d` and `fused_bspline_sample_affine_3d`) evaluating 64-tap order-3 cardinal B-spline weights in registers on mirror-padded `c_pad` with fused `[-0.5, N - 0.5)` domain check, `defaultvalue`, and per-volume Jacobian scaling, eliminating 8x `F.grid_sample` launches and `F.affine_grid` / 8-tap intermediate buffers across `_sample_bspline_padded_5d`, `_sample_field_itk`, `_apply_timeseries_4d`, and `resample_series` (`max_abs_err <= 2.2e-5` vs CPU 8-tap reference on both MPS and host-compiled CUDA C++ twin, including oblique direction cosines).
+- **`67.1M`-Voxel GPU `genericLabel` & `bSpline` `batch_apply_transforms` + Zero-Copy `ContinuousField.__init__` (`src/syntx/transforms.py`)**:
+  - Raised the GPU voxel gate on `genericLabel` (`fused_generic_label_vote_3d`) and `bSpline` in `batch_apply_transforms` to `<= 67,108,864` voxels so wide-FOV `407x407x221` (`36.6M`-voxel) PET parcellation projections execute on GPU in a single shared-grid pass, and added a zero-copy `img.view().T` C-contiguous 3-D scalar fastpath in `ContinuousField.__init__` (eliminating ~400 29 MB CPU copies and GPU `.permute(2, 1, 0).contiguous()` allocations in DWI `AtlasPriorSampler`).
+- **Single-Pass C-Contiguous 4-D Temporal Mean, DVARS, & Variance (`src/syntx/motion.py`)**:
+  - Added `_temporal_mean_nd` and `_series_dvars_var_mean` operating on zero-copy `arr.T.reshape(T, -1)` slices for Fortran-contiguous 4-D `ANTsImage` arrays, eliminating 6 strided `3.1 MB`-stride passes and ~6 GiB of float64 temporaries in `calculate_dvars` and `motion_correction` (`38.75 s -> 2.84 s` even at 100% foreground under 10-worker CPU contention, `< 0.8 s` on ~25% brain masks; `0.0` relative DVARS error and `< 4e-8` variance error vs float64 reference), and exposing `result["mean_corrected"]` + `result["transform_chains"]`.
+- **Zero-Disk `write_transforms=False` & Zero Redundant `.mat` Re-Reads (`src/syntx/{motion,motion_batched,motion_reference,motion_design,transforms}.py`)**:
+  - Added `center` metadata to `TransformElement.from_affine`, `_extract_rigid_parameters_from_element`, and `write_transforms: bool = True` across `motion_correction`, `batched_rigid_register_pass`, `motion_correct_grouped`, and `motion_correct_design`, eliminating ~1,000 `ants.read_transform` disk reads and suppressing internal `h0_*.mat` disk writes inside `motion_correct_design._joint`.
+- **Benchmark & Guard Hygiene (`benchmarks/fast_syn_ants_benchmark.py`, `tests/test_pyramid_guard.py`)**:
+  - Updated `fast_syn_ants_benchmark.py` to use `syntx.viz.render_registration_qc(..., n_panels=4)` and synchronized `tvf.py` velocity-field `interpolate` allow-count (`4`) in `test_pyramid_guard.py`.
+- **Verification**: `python3 -m antsxqc.lint src/syntx` -> `0 finding(s)` (zero `.antsxqc-allow`); full CPU `pytest tests -m "not slow"` -> **`2,836 passed, 32 skipped, 0 failed`** + live MPS & host-compiled CUDA C++ twin suites -> **`53 passed, 0 failed`**.
 
 ---
 

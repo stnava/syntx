@@ -652,6 +652,9 @@ def _joint(image, design: Design, *, init: str = "levels", surround_weight: Opti
         kw0.update(backend=backend, **knobs)
     if kw0.get("outprefix") is not None:
         kw0["outprefix"] = f"{kw0['outprefix']}h0_"
+    kw0["write_transforms"] = False
+    from .motion import _extract_rigid_parameters_from_element, _temporal_mean_nd
+
     if design.n_levels == 1:
         # projected, one level: H0 is the plain registration to the mean, then the group-wise pass with an intercept model
         kw00 = {k: v for k, v in kw0.items() if k not in ("preset", "backend")}
@@ -659,17 +662,27 @@ def _joint(image, design: Design, *, init: str = "levels", surround_weight: Opti
             kw00.setdefault("pe_axis", design.pe_axis)
         r0 = motion_correction(image, reference="mean", type_of_transform="Rigid", backend=backend, **kw00)
         mc0 = r0["motion_corrected"]
-        ref0_h0 = ants.slice_image(mc0, axis=3, idx=0)
-        h0 = {"motion_corrected": mc0, "fwdtransforms": [list(c) for c in r0.fwdtransforms],
-              "group_means": [ref0_h0.new_image_like(mc0.numpy().mean(axis=-1).astype(np.float32))],
-              "cross_link": [], "cross_converged": [], "cross_registrations": None}
+        mean0_img = r0.get("mean_corrected")
+        if mean0_img is None:
+            ref0_h0 = ants.slice_image(mc0, axis=3, idx=0)
+            mc0_v = mc0.view() if hasattr(mc0, "view") else mc0.numpy()
+            mean0_img = ref0_h0.new_image_like(_temporal_mean_nd(mc0_v).astype(np.float32))
+        h0 = {
+            "motion_corrected": mc0,
+            "fwdtransforms": [list(c) for c in r0.fwdtransforms],
+            "transform_chains": list(r0["transform_chains"]) if r0.get("transform_chains") is not None else None,
+            "group_means": [mean0_img],
+            "cross_link": [],
+            "cross_converged": [],
+            "cross_registrations": None,
+        }
     else:
         h0 = motion_correct_grouped(image, levels, cross_link=links, cross_group_debias=False, **kw0)
     corrected0 = h0["motion_corrected"]
     arr0 = corrected0.view() if hasattr(corrected0, "view") else corrected0.numpy()
     ref0_3d = h0["group_means"][0]
     ref_level = {
-        int(k): ref0_3d.new_image_like(arr0[..., levels == k].mean(axis=-1).astype(np.float32))
+        int(k): ref0_3d.new_image_like(_temporal_mean_nd(arr0, indices=np.flatnonzero(levels == k)).astype(np.float32))
         for k in np.unique(levels)
     }
     refs = [ref_level[int(levels[t])] for t in range(T)]
@@ -688,7 +701,20 @@ def _joint(image, design: Design, *, init: str = "levels", surround_weight: Opti
                 continue
             h = _extract_rigid_parameters(ants.read_transform(f), 3)[2] @ h
         return h
-    H0 = [_compose(h0["fwdtransforms"][t], include_eddy=False) for t in range(T)]
+
+    def _compose_chain(ch_obj, *, include_eddy: bool = True):
+        h = np.eye(4)
+        for el in ch_obj.elements:
+            if not include_eddy and is_eddy_transform(el.path):
+                continue
+            h = _extract_rigid_parameters_from_element(el, 3, default_center=com)[2] @ h
+        return h
+
+    h0_chains = h0.get("transform_chains")
+    if h0_chains is not None:
+        H0 = [_compose_chain(h0_chains[t], include_eddy=False) for t in range(T)]
+    else:
+        H0 = [_compose(h0["fwdtransforms"][t], include_eddy=False) for t in range(T)]
     t_init = np.array([H[:3, 3] + (H[:3, :3] - np.eye(3)) @ com for H in H0])
     om_init = np.array([_Rot.from_matrix(H[:3, :3]).as_rotvec() for H in H0])
     kw1 = dict(kwargs)
@@ -761,11 +787,16 @@ def _joint(image, design: Design, *, init: str = "levels", surround_weight: Opti
     r1 = motion_correction(image, reference=refs, type_of_transform="Rigid", **kw1)
 
     chains = [list(r1.fwdtransforms[t]) for t in range(T)]
+    r1_chains = r1.get("transform_chains")
     motion_corrected = r1["motion_corrected"]
     pe1 = r1.get("pe_affine")
     jac = np.ones(T) if pe1 is None else np.asarray(pe1["jacobian"], dtype=float)
-    composed_all = [_compose(c) for c in chains]
-    composed_rigid = [_compose([rigid_transform_of(c)]) for c in chains]
+    if r1_chains is not None:
+        composed_all = [_compose_chain(r1_chains[t], include_eddy=True) for t in range(T)]
+        composed_rigid = [_compose_chain(r1_chains[t], include_eddy=False) for t in range(T)]
+    else:
+        composed_all = [_compose(c) for c in chains]
+        composed_rigid = [_compose([rigid_transform_of(c)]) for c in chains]
     fd_radius = float(kwargs.get("fd_radius", 50.0))
     fd_raw = jenkinson_framewise_displacement(composed_all, fd_radius, com)
     fd = jenkinson_framewise_displacement(composed_rigid, fd_radius, com)
@@ -801,7 +832,8 @@ def _joint(image, design: Design, *, init: str = "levels", surround_weight: Opti
                cross_group_offset=beta_levels, group_offset_fd=None, pe_pseudomotion_debias=r1.get("pe_pseudomotion_debias"),
                frame_converged=(np.asarray(r1["convergence"]["frame_converged"], dtype=bool) if r1.get("convergence") else np.ones(T, dtype=bool)),
                cross_converged=list(h0.get("cross_converged") or []), cross_link=list(h0.get("cross_link") or []),
-               fwdtransforms=chains, group_results=[r1], group_indices=[np.arange(T)], group_means=[ref_level[int(k)] for k in sorted(ref_level)],
+               fwdtransforms=chains, transform_chains=(list(r1_chains) if r1_chains is not None else None),
+               group_results=[r1], group_indices=[np.arange(T)], group_means=[ref_level[int(k)] for k in sorted(ref_level)],
                cross_registrations=h0.get("cross_registrations"), preset=kw0.get("preset"), h0=h0)
     attach_band_limited_fd(out, image, translations_mm, rotations_deg, tr_s=kwargs.get("tr"), radius=fd_radius, fd_method="jenkinson", center_of_mass=com)
     out = _normalized(out, design, engine_name, ("motion_correct_grouped(identity links) + motion_correction(design in the metric, prior)" if projected

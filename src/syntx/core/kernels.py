@@ -8529,6 +8529,145 @@ kernel void syn_cfl_delta_coords_3d(
     coords_r_out[p3 + 1] = pr0 * m_cfl[1] + pr1 * m_cfl[4] + pr2 * m_cfl[7] + b_cfl[1];
     coords_r_out[p3 + 2] = pr0 * m_cfl[2] + pr1 * m_cfl[5] + pr2 * m_cfl[8] + b_cfl[2];
 }
+
+inline float bspline_eval_padded_msl(
+    device const float* c_vol,
+    int nx, int ny, int nz,
+    float cx, float cy, float cz
+) {
+    float ccx = clamp(cx, -0.5f, float(nx) - 0.5f - 1e-6f);
+    float ccy = clamp(cy, -0.5f, float(ny) - 0.5f - 1e-6f);
+    float ccz = clamp(cz, -0.5f, float(nz) - 0.5f - 1e-6f);
+    int ix0 = int(floor(ccx));
+    int iy0 = int(floor(ccy));
+    int iz0 = int(floor(ccz));
+    float tx = ccx - float(ix0), omx = 1.0f - tx;
+    float ty = ccy - float(iy0), omy = 1.0f - ty;
+    float tz = ccz - float(iz0), omz = 1.0f - tz;
+
+    float wx0 = (omx * omx * omx) * (1.0f / 6.0f);
+    float wx1 = (3.0f * tx * tx * tx - 6.0f * tx * tx + 4.0f) * (1.0f / 6.0f);
+    float wx3 = (tx * tx * tx) * (1.0f / 6.0f);
+    float wx2 = 1.0f - (wx0 + wx1 + wx3);
+
+    float wy[4];
+    wy[0] = (omy * omy * omy) * (1.0f / 6.0f);
+    wy[1] = (3.0f * ty * ty * ty - 6.0f * ty * ty + 4.0f) * (1.0f / 6.0f);
+    wy[3] = (ty * ty * ty) * (1.0f / 6.0f);
+    wy[2] = 1.0f - (wy[0] + wy[1] + wy[3]);
+
+    float wz[4];
+    wz[0] = (omz * omz * omz) * (1.0f / 6.0f);
+    wz[1] = (3.0f * tz * tz * tz - 6.0f * tz * tz + 4.0f) * (1.0f / 6.0f);
+    wz[3] = (tz * tz * tz) * (1.0f / 6.0f);
+    wz[2] = 1.0f - (wz[0] + wz[1] + wz[3]);
+
+    int bx = clamp(ix0 + 1, 0, nx);
+    int by = clamp(iy0 + 1, 0, ny);
+    int bz = clamp(iz0 + 1, 0, nz);
+    long px = long(nx + 4);
+    long py = long(ny + 4);
+
+    float acc_z = 0.0f;
+    for (int dz = 0; dz < 4; ++dz) {
+        long z_off = long(bz + dz) * py;
+        float acc_y = 0.0f;
+        for (int dy = 0; dy < 4; ++dy) {
+            device const float* row = c_vol + (z_off + long(by + dy)) * px + long(bx);
+            float sx = wx0 * row[0] + wx1 * row[1] + wx2 * row[2] + wx3 * row[3];
+            acc_y += wy[dy] * sx;
+        }
+        acc_z += wz[dz] * acc_y;
+    }
+    return acc_z;
+}
+
+kernel void bspline_sample_cidx_3d(
+    device const float* c_pad [[buffer(0)]],
+    device const float* cidx [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device float* out_vals [[buffer(3)]],
+    constant int4& dims0 [[buffer(4)]],
+    constant int4& dims1 [[buffer(5)]],
+    constant float4& cfg [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int p = int(gid.x);
+    int row_bc = int(gid.y);
+    int n_pts = dims0.x, b_sz = dims0.y, n_ch = dims0.z, flags = dims0.w;
+    int nx = dims1.x, ny = dims1.y, nz = dims1.z;
+    if (p >= n_pts || row_bc >= b_sz * n_ch) return;
+
+    int b = row_bc / n_ch;
+    bool cidx_bcast = (flags & 1) != 0;
+    bool check_inside = (flags & 2) != 0;
+    bool has_scale = (flags & 4) != 0;
+
+    long cidx_off = (long(cidx_bcast ? 0 : b) * long(n_pts) + long(p)) * 3L;
+    float cx = cidx[cidx_off + 0];
+    float cy = cidx[cidx_off + 1];
+    float cz = cidx[cidx_off + 2];
+
+    long out_idx = long(row_bc) * long(n_pts) + long(p);
+    if (check_inside) {
+        bool inside = (cx >= -0.5f - 1e-5f && cx < float(nx) - 0.5f - 1e-5f &&
+                       cy >= -0.5f - 1e-5f && cy < float(ny) - 0.5f - 1e-5f &&
+                       cz >= -0.5f - 1e-5f && cz < float(nz) - 0.5f - 1e-5f);
+        if (!inside) {
+            out_vals[out_idx] = cfg.x * (has_scale ? scales[row_bc] : 1.0f);
+            return;
+        }
+    }
+
+    long pad_stride = long(nz + 4) * long(ny + 4) * long(nx + 4);
+    float val = bspline_eval_padded_msl(c_pad + long(row_bc) * pad_stride, nx, ny, nz, cx, cy, cz);
+    if (has_scale) val *= scales[row_bc];
+    out_vals[out_idx] = val;
+}
+
+kernel void bspline_sample_affine_3d(
+    device const float* c_pad [[buffer(0)]],
+    device const float* m_idx [[buffer(1)]],
+    device const float* scales [[buffer(2)]],
+    device float* out_vals [[buffer(3)]],
+    constant int4& dims0 [[buffer(4)]],
+    constant int4& dims1 [[buffer(5)]],
+    constant float4& cfg [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int q = int(gid.x);
+    int b = int(gid.y);
+    int rx = dims0.x, ry = dims0.y, rz = dims0.z, b_sz = dims0.w;
+    int nx = dims1.x, ny = dims1.y, nz = dims1.z, flags = dims1.w;
+    int n_vox = rx * ry * rz;
+    if (q >= n_vox || b >= b_sz) return;
+
+    int ix = q % rx;
+    int rem = q / rx;
+    int iy = rem % ry;
+    int iz = rem / ry;
+
+    device const float* m = m_idx + long(b) * 12L;
+    float fx = float(ix), fy = float(iy), fz = float(iz);
+    float cx = m[0] * fx + m[1] * fy + m[2] * fz + m[3];
+    float cy = m[4] * fx + m[5] * fy + m[6] * fz + m[7];
+    float cz = m[8] * fx + m[9] * fy + m[10] * fz + m[11];
+
+    bool has_scale = (flags & 1) != 0;
+    float sc = has_scale ? scales[b] : 1.0f;
+    long out_idx = long(b) * long(n_vox) + long(q);
+    bool inside = (cx >= -0.5f - 1e-5f && cx < float(nx) - 0.5f - 1e-5f &&
+                   cy >= -0.5f - 1e-5f && cy < float(ny) - 0.5f - 1e-5f &&
+                   cz >= -0.5f - 1e-5f && cz < float(nz) - 0.5f - 1e-5f);
+    if (!inside) {
+        out_vals[out_idx] = cfg.x * sc;
+        return;
+    }
+
+    long pad_stride = long(nz + 4) * long(ny + 4) * long(nx + 4);
+    float val = bspline_eval_padded_msl(c_pad + long(b) * pad_stride, nx, ny, nz, cx, cy, cz);
+    out_vals[out_idx] = val * sc;
+}
 """
 
 _CUDA_R2_3D = r"""
@@ -8975,6 +9114,152 @@ extern "C" __global__ void syn_cfl_delta_coords_3d(
         coords_r_out[p3 + 2] = pr0 * m_cfl[2] + pr1 * m_cfl[5] + pr2 * m_cfl[8] + b_cfl[2];
     }
 }
+
+__device__ inline float bspline_eval_padded_cu(
+    const float* __restrict__ c_vol,
+    int nx, int ny, int nz,
+    float cx, float cy, float cz
+) {
+    float ccx = fminf(fmaxf(cx, -0.5f), (float)nx - 0.5f - 1e-6f);
+    float ccy = fminf(fmaxf(cy, -0.5f), (float)ny - 0.5f - 1e-6f);
+    float ccz = fminf(fmaxf(cz, -0.5f), (float)nz - 0.5f - 1e-6f);
+    int ix0 = (int)floorf(ccx);
+    int iy0 = (int)floorf(ccy);
+    int iz0 = (int)floorf(ccz);
+    float tx = ccx - (float)ix0, omx = 1.0f - tx;
+    float ty = ccy - (float)iy0, omy = 1.0f - ty;
+    float tz = ccz - (float)iz0, omz = 1.0f - tz;
+
+    float wx0 = (omx * omx * omx) * (1.0f / 6.0f);
+    float wx1 = (3.0f * tx * tx * tx - 6.0f * tx * tx + 4.0f) * (1.0f / 6.0f);
+    float wx3 = (tx * tx * tx) * (1.0f / 6.0f);
+    float wx2 = 1.0f - (wx0 + wx1 + wx3);
+
+    float wy[4];
+    wy[0] = (omy * omy * omy) * (1.0f / 6.0f);
+    wy[1] = (3.0f * ty * ty * ty - 6.0f * ty * ty + 4.0f) * (1.0f / 6.0f);
+    wy[3] = (ty * ty * ty) * (1.0f / 6.0f);
+    wy[2] = 1.0f - (wy[0] + wy[1] + wy[3]);
+
+    float wz[4];
+    wz[0] = (omz * omz * omz) * (1.0f / 6.0f);
+    wz[1] = (3.0f * tz * tz * tz - 6.0f * tz * tz + 4.0f) * (1.0f / 6.0f);
+    wz[3] = (tz * tz * tz) * (1.0f / 6.0f);
+    wz[2] = 1.0f - (wz[0] + wz[1] + wz[3]);
+
+    int bx = r2_clamp_i(ix0 + 1, 0, nx);
+    int by = r2_clamp_i(iy0 + 1, 0, ny);
+    int bz = r2_clamp_i(iz0 + 1, 0, nz);
+    long long px = (long long)(nx + 4);
+    long long py = (long long)(ny + 4);
+
+    float acc_z = 0.0f;
+    for (int dz = 0; dz < 4; ++dz) {
+        long long z_off = (long long)(bz + dz) * py;
+        float acc_y = 0.0f;
+        for (int dy = 0; dy < 4; ++dy) {
+            const float* row = c_vol + (z_off + (long long)(by + dy)) * px + (long long)bx;
+            float sx = wx0 * row[0] + wx1 * row[1] + wx2 * row[2] + wx3 * row[3];
+            acc_y += wy[dy] * sx;
+        }
+        acc_z += wz[dz] * acc_y;
+    }
+    return acc_z;
+}
+
+extern "C" __global__ void bspline_sample_cidx_3d(
+    const float* __restrict__ c_pad,
+    const float* __restrict__ cidx,
+    const float* __restrict__ scales,
+    float* __restrict__ out_vals,
+    int n_pts,
+    int b_sz,
+    int n_ch,
+    int flags,
+    int nx,
+    int ny,
+    int nz,
+    double default_val_d
+) {
+    float def_val = (float)default_val_d;
+    bool cidx_bcast = (flags & 1) != 0;
+    bool check_inside = (flags & 2) != 0;
+    bool has_scale = (flags & 4) != 0;
+    long long pad_stride = (long long)(nz + 4) * (long long)(ny + 4) * (long long)(nx + 4);
+    int n_rows = b_sz * n_ch;
+
+    for (int row_bc = blockIdx.y; row_bc < n_rows; row_bc += gridDim.y) {
+        int b = row_bc / n_ch;
+        float sc = has_scale ? scales[row_bc] : 1.0f;
+        const float* c_vol = c_pad + (long long)row_bc * pad_stride;
+        for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < n_pts; p += gridDim.x * blockDim.x) {
+            long long cidx_off = ((long long)(cidx_bcast ? 0 : b) * (long long)n_pts + (long long)p) * 3LL;
+            float cx = cidx[cidx_off + 0];
+            float cy = cidx[cidx_off + 1];
+            float cz = cidx[cidx_off + 2];
+            long long out_idx = (long long)row_bc * (long long)n_pts + (long long)p;
+            if (check_inside) {
+                bool inside = (cx >= -0.5f - 1e-5f && cx < (float)nx - 0.5f - 1e-5f &&
+                               cy >= -0.5f - 1e-5f && cy < (float)ny - 0.5f - 1e-5f &&
+                               cz >= -0.5f - 1e-5f && cz < (float)nz - 0.5f - 1e-5f);
+                if (!inside) {
+                    out_vals[out_idx] = def_val * sc;
+                    continue;
+                }
+            }
+            out_vals[out_idx] = bspline_eval_padded_cu(c_vol, nx, ny, nz, cx, cy, cz) * sc;
+        }
+    }
+}
+
+extern "C" __global__ void bspline_sample_affine_3d(
+    const float* __restrict__ c_pad,
+    const float* __restrict__ m_idx,
+    const float* __restrict__ scales,
+    float* __restrict__ out_vals,
+    int rx,
+    int ry,
+    int rz,
+    int b_sz,
+    int nx,
+    int ny,
+    int nz,
+    int flags,
+    double default_val_d
+) {
+    float def_val = (float)default_val_d;
+    bool has_scale = (flags & 1) != 0;
+    int n_vox = rx * ry * rz;
+    long long pad_stride = (long long)(nz + 4) * (long long)(ny + 4) * (long long)(nx + 4);
+
+    for (int b = blockIdx.y; b < b_sz; b += gridDim.y) {
+        const float* m = m_idx + (long long)b * 12LL;
+        float m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3];
+        float m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7];
+        float m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11];
+        float sc = has_scale ? scales[b] : 1.0f;
+        const float* c_vol = c_pad + (long long)b * pad_stride;
+        for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n_vox; q += gridDim.x * blockDim.x) {
+            int ix = q % rx;
+            int rem = q / rx;
+            int iy = rem % ry;
+            int iz = rem / ry;
+            float fx = (float)ix, fy = (float)iy, fz = (float)iz;
+            float cx = m0 * fx + m1 * fy + m2 * fz + m3;
+            float cy = m4 * fx + m5 * fy + m6 * fz + m7;
+            float cz = m8 * fx + m9 * fy + m10 * fz + m11;
+            long long out_idx = (long long)b * (long long)n_vox + (long long)q;
+            bool inside = (cx >= -0.5f - 1e-5f && cx < (float)nx - 0.5f - 1e-5f &&
+                           cy >= -0.5f - 1e-5f && cy < (float)ny - 0.5f - 1e-5f &&
+                           cz >= -0.5f - 1e-5f && cz < (float)nz - 0.5f - 1e-5f);
+            if (!inside) {
+                out_vals[out_idx] = def_val * sc;
+                continue;
+            }
+            out_vals[out_idx] = bspline_eval_padded_cu(c_vol, nx, ny, nz, cx, cy, cz) * sc;
+        }
+    }
+}
 """
 
 
@@ -9352,3 +9637,162 @@ def fused_syn_cfl_prepare_3d(
             ],
         )
     return delta_l_out, delta_r_out, coords_l_out, coords_r_out
+
+
+def fused_bspline_sample_cidx_3d(
+    c_pad: torch.Tensor,
+    cidx_b: torch.Tensor,
+    shape_xyz: Sequence[int],
+    *,
+    check_inside: bool = False,
+    defaultvalue: float = 0.0,
+    scales: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Single-launch 64-tap 3-D cubic B-spline evaluation on mirror-padded coefficients
+    ``c_pad`` ``(B, C, nz+4, ny+4, nx+4)`` at continuous indices ``cidx_b`` ``(1|B, N_pts, 3)``.
+    Eliminates 8 separate ``F.grid_sample`` launches and all intermediate coordinate/weight buffers."""
+    if (
+        c_pad.ndim != 5
+        or cidx_b.ndim != 3
+        or cidx_b.shape[-1] != 3
+        or c_pad.dtype != torch.float32
+        or cidx_b.dtype != torch.float32
+        or len(shape_xyz) != 3
+        or (torch.is_grad_enabled() and (c_pad.requires_grad or cidx_b.requires_grad))
+    ):
+        return None
+    b_sz, n_ch = int(c_pad.shape[0]), int(c_pad.shape[1])
+    b_cidx, n_pts = int(cidx_b.shape[0]), int(cidx_b.shape[1])
+    if b_cidx not in (1, b_sz):
+        return None
+    nx, ny, nz = int(shape_xyz[0]), int(shape_xyz[1]), int(shape_xyz[2])
+    if c_pad.shape[2:] != (nz + 4, ny + 4, nx + 4):
+        return None
+
+    dev = c_pad.device
+    use_mps = has_mps_shader_backend(dev)
+    use_cuda = (not use_mps) and has_cuda_nvrtc_backend(dev)
+    if not (use_mps or use_cuda):
+        return None
+
+    n_rows = b_sz * n_ch
+    if n_pts == 0 or n_rows == 0:
+        return torch.empty((b_sz, n_ch, n_pts), device=dev, dtype=torch.float32)
+
+    fn_cu = None
+    if use_cuda:
+        fn_cu = _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "bspline_sample_cidx_3d", dev)
+        if fn_cu is None:
+            return None
+
+    cp_c = c_pad if c_pad.is_contiguous() else c_pad.contiguous()
+    ci_c = cidx_b if cidx_b.is_contiguous() else cidx_b.contiguous()
+    has_scale = scales is not None
+    if has_scale:
+        sc_t = scales.to(device=dev, dtype=torch.float32)
+        if sc_t.numel() == b_sz and n_ch > 1:
+            sc_t = sc_t.reshape(b_sz, 1).expand(b_sz, n_ch).reshape(n_rows)
+        elif sc_t.numel() == n_rows:
+            sc_t = sc_t.reshape(n_rows)
+        else:
+            return None
+        sc_c = sc_t if sc_t.is_contiguous() else sc_t.contiguous()
+    else:
+        sc_c = _cached_zero_vec3(dev)
+
+    cidx_bcast = (b_cidx == 1) and (b_sz > 1 or b_cidx == 1)
+    flags = (1 if cidx_bcast else 0) | ((1 if check_inside else 0) << 1) | ((1 if has_scale else 0) << 2)
+    out = torch.empty((b_sz, n_ch, n_pts), device=dev, dtype=torch.float32)
+
+    if use_mps:
+        dims0 = _cached_int4(dev, n_pts, b_sz, n_ch, flags)
+        dims1 = _cached_int4(dev, nx, ny, nz, 0)
+        cfg = _cached_float4(dev, float(defaultvalue), 0.0, 0.0, 0.0)
+        lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
+        lib.bspline_sample_cidx_3d(cp_c, ci_c, sc_c, out, dims0, dims1, cfg, threads=(n_pts, n_rows, 1))
+    else:
+        gx = min(_ceil_div(n_pts, 256), 1_048_576)
+        gy = min(int(n_rows), 65535)
+        fn_cu(
+            grid=(gx, gy, 1),
+            block=(256, 1, 1),
+            args=[cp_c, ci_c, sc_c, out, n_pts, b_sz, n_ch, flags, nx, ny, nz, float(defaultvalue)],
+        )
+    return out
+
+
+def fused_bspline_sample_affine_3d(
+    c_pad: torch.Tensor,
+    m_idx_b34: torch.Tensor,
+    ref_shape_xyz: Sequence[int],
+    shape_xyz: Sequence[int],
+    *,
+    defaultvalue: float = 0.0,
+    scales: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Single-launch 3-D affine + 64-tap cubic B-spline volume resampling on ``c_pad``
+    ``(B, 1, nz+4, ny+4, nx+4)`` with voxel-to-index matrix ``m_idx_b34`` ``(B, 3, 4)``,
+    returning ``(B, rz, ry, rx)`` with zero ``F.affine_grid`` or 8-tap intermediate buffers."""
+    if (
+        c_pad.ndim != 5
+        or c_pad.shape[1] != 1
+        or m_idx_b34.ndim != 3
+        or m_idx_b34.shape[1:] != (3, 4)
+        or m_idx_b34.shape[0] != c_pad.shape[0]
+        or c_pad.dtype != torch.float32
+        or m_idx_b34.dtype != torch.float32
+        or len(ref_shape_xyz) != 3
+        or len(shape_xyz) != 3
+        or (torch.is_grad_enabled() and (c_pad.requires_grad or m_idx_b34.requires_grad))
+    ):
+        return None
+    b_sz = int(c_pad.shape[0])
+    rx, ry, rz = int(ref_shape_xyz[0]), int(ref_shape_xyz[1]), int(ref_shape_xyz[2])
+    nx, ny, nz = int(shape_xyz[0]), int(shape_xyz[1]), int(shape_xyz[2])
+    if c_pad.shape[2:] != (nz + 4, ny + 4, nx + 4):
+        return None
+
+    dev = c_pad.device
+    use_mps = has_mps_shader_backend(dev)
+    use_cuda = (not use_mps) and has_cuda_nvrtc_backend(dev)
+    if not (use_mps or use_cuda):
+        return None
+
+    n_vox = rx * ry * rz
+    if n_vox == 0 or b_sz == 0:
+        return torch.empty((b_sz, rz, ry, rx), device=dev, dtype=torch.float32)
+
+    fn_cu = None
+    if use_cuda:
+        fn_cu = _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "bspline_sample_affine_3d", dev)
+        if fn_cu is None:
+            return None
+
+    cp_c = c_pad if c_pad.is_contiguous() else c_pad.contiguous()
+    mi_c = m_idx_b34 if m_idx_b34.is_contiguous() else m_idx_b34.contiguous()
+    has_scale = scales is not None
+    if has_scale:
+        sc_t = scales.to(device=dev, dtype=torch.float32).reshape(b_sz)
+        sc_c = sc_t if sc_t.is_contiguous() else sc_t.contiguous()
+    else:
+        sc_c = _cached_zero_vec3(dev)
+
+    flags = 1 if has_scale else 0
+    out = torch.empty((b_sz, rz, ry, rx), device=dev, dtype=torch.float32)
+
+    if use_mps:
+        dims0 = _cached_int4(dev, rx, ry, rz, b_sz)
+        dims1 = _cached_int4(dev, nx, ny, nz, flags)
+        cfg = _cached_float4(dev, float(defaultvalue), 0.0, 0.0, 0.0)
+        lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
+        lib.bspline_sample_affine_3d(cp_c, mi_c, sc_c, out, dims0, dims1, cfg, threads=(n_vox, b_sz, 1))
+    else:
+        gx = min(_ceil_div(n_vox, 256), 1_048_576)
+        gy = min(int(b_sz), 65535)
+        fn_cu(
+            grid=(gx, gy, 1),
+            block=(256, 1, 1),
+            args=[cp_c, mi_c, sc_c, out, rx, ry, rz, b_sz, nx, ny, nz, flags, float(defaultvalue)],
+        )
+    return out
+

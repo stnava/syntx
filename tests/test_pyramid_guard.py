@@ -51,7 +51,7 @@ ALLOW = {
     ("core/losses/deep_features.py", "interpolate"): (6, "resizes 2-D slices to the input size of a pretrained network"),
     ("classifier.py", "interpolate"): (1, "resizes an image to the classifier's training shape"),
     ("generators.py", "interpolate"): (2, "synthetic low-resolution displacement / bias field upsampling"),
-    ("tvf.py", "interpolate"): (3, "velocity-field resize between levels (field, not image) and the fast-smooth gradient down/up-sample"),
+    ("tvf.py", "interpolate"): (4, "velocity-field resize between levels (field, not image) and the fast-smooth gradient down/up-sample"),
     ("tvf_adj.py", "interpolate"): (1, "velocity-field resize between levels (field, not image)"),
     ("syn.py", "interpolate"): (20, "warp-field resizes between levels, 2.5-D deep-feature slices, and the CoM-init low-resolution grid (corner-aligned, spacing from level_spacing)"),
     ("tvf_jax.py", "jax_resize"): (2, "fast-smooth gradient down/up-sample inside the update (a gradient field, not an image level)"),

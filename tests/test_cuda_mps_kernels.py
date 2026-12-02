@@ -1675,3 +1675,63 @@ def test_cuda_and_mps_round2_tier1_kernels_parity(monkeypatch):
     assert ("r2_3d", "dd_chord_sa_fwd_3d") in K._CUDA_KERNEL_CACHE
     assert ("r2_3d", "dd_hinge_stats_2d") in K._CUDA_KERNEL_CACHE
     assert ("r2_3d", "syn_cfl_delta_coords_3d") in K._CUDA_KERNEL_CACHE
+
+
+def test_fused_bspline_3d_cuda_mps_twin_parity(monkeypatch):
+    """Verify ``bspline_sample_cidx_3d`` and ``bspline_sample_affine_3d`` on host-compiled CUDA C++ twin."""
+    import numpy as np
+
+    from syntx import core as K_pkg
+    from syntx.transforms import _bspline_prefilter_and_pad_5d, _sample_bspline_padded_5d
+
+    K = K_pkg.kernels
+    rng = np.random.default_rng(20261202)
+    vol = rng.standard_normal((3, 1, 14, 18, 16), dtype=np.float32)
+    cidx = torch.tensor(rng.uniform(-1.2, 18.5, size=(3, 512, 3)), dtype=torch.float32)
+    sc = torch.tensor([1.0, 0.91, 1.07], dtype=torch.float32)
+    c_pad = _bspline_prefilter_and_pad_5d(torch.from_numpy(vol))
+    shape_t = torch.tensor([16.0, 18.0, 14.0])
+
+    # Pure ATen reference (with custom kernels disabled)
+    monkeypatch.setattr(K, "has_mps_shader_backend", lambda device=None: False)
+    monkeypatch.setattr(K, "has_cuda_nvrtc_backend", lambda device=None: False)
+    ref_in = _sample_bspline_padded_5d(c_pad, cidx, shape_t, check_inside=True, defaultvalue=-2.25, scales=sc)
+    ref_un = _sample_bspline_padded_5d(c_pad, cidx[:1], shape_t, check_inside=False, defaultvalue=0.0, scales=None)
+
+    gz, gy, gx = torch.meshgrid(
+        torch.arange(14, dtype=torch.float32) + 0.15,
+        torch.arange(18, dtype=torch.float32) - 0.25,
+        torch.arange(16, dtype=torch.float32) + 0.35,
+        indexing="ij",
+    )
+    cidx_grid = torch.stack([gx.reshape(-1), gy.reshape(-1), gz.reshape(-1)], dim=-1).unsqueeze(0).expand(3, -1, -1)
+    ref_aff = _sample_bspline_padded_5d(
+        c_pad, cidx_grid, shape_t, check_inside=True, defaultvalue=-1.5, scales=sc
+    ).reshape(3, 14, 18, 16)
+
+    # Enable host-compiled CUDA C++ twin
+    monkeypatch.delenv("SYNTX_DISABLE_CUSTOM_KERNELS", raising=False)
+    monkeypatch.setattr(K, "_DISABLE_CUSTOM_KERNELS", False)
+    monkeypatch.setattr(K, "_CUDA_NVRTC_FAILED", False)
+    monkeypatch.setattr(K, "_CUDA_KERNEL_CACHE", {})
+    monkeypatch.setattr(K, "has_cuda_nvrtc_backend", lambda device=None: not K._custom_kernels_disabled())
+    monkeypatch.setattr(torch.cuda, "_compile_kernel", _make_host_cuda_compiler(), raising=False)
+
+    got_in = _sample_bspline_padded_5d(c_pad, cidx, shape_t, check_inside=True, defaultvalue=-2.25, scales=sc)
+    got_un = _sample_bspline_padded_5d(c_pad, cidx[:1], shape_t, check_inside=False, defaultvalue=0.0, scales=None)
+    assert ("r2_3d", "bspline_sample_cidx_3d") in K._CUDA_KERNEL_CACHE
+    assert float((got_in - ref_in).abs().max().item()) < 2e-5
+    assert float((got_un - ref_un).abs().max().item()) < 2e-5
+
+    m_idx = torch.eye(3, 4, dtype=torch.float32).unsqueeze(0).repeat(3, 1, 1)
+    m_idx[:, 0, 3] = 0.35
+    m_idx[:, 1, 3] = -0.25
+    m_idx[:, 2, 3] = 0.15
+    got_aff = K.fused_bspline_sample_affine_3d(
+        c_pad, m_idx, (16, 18, 14), (16, 18, 14), defaultvalue=-1.5, scales=sc
+    )
+    assert got_aff is not None
+    assert ("r2_3d", "bspline_sample_affine_3d") in K._CUDA_KERNEL_CACHE
+    assert float((got_aff - ref_aff).abs().max().item()) < 2e-5
+
+

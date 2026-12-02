@@ -85,26 +85,61 @@ def _register_group_backward(img4d_g, mean_img, kw, backend, verbose, ref_intens
     # backward chain per frame: [rigid_b, eddy_b] maps frame points -> mean points as E_b o R_b (a transform list acts
     # first-listed first). The forward map is its inverse R_b^-1 o E_b^-1: the inverted eddy file first, then the
     # inverted rigid; the rigid stays identifiable by name (``rigid_transform_of``), the eddy inverse as ``*_eddy_fwd.mat``.
-    fwd, params, homogs, jac_f = [], [], [], []
+    from .motion import _extract_rigid_parameters_from_element, _temporal_mean_nd
+    from .transforms import TransformElement
+
+    write_tx = bool(kw.get("write_transforms", True))
+    fwd, params, homogs, jac_f, chains_f = [], [], [], [], []
     pe_b = res_b.get("pe_affine")
+    ch_b_list = res_b.get("transform_chains")
     for li in range(n):
         chain_b = list(res_b.fwdtransforms[li])
         rigid_b = rigid_transform_of(chain_b)
-        rigid_f = _invert_affine_file(rigid_b, rigid_b.replace(".mat", "_fwd.mat"))
-        chain_f = [rigid_f]
         eddy_b = [f for f in chain_b if is_eddy_transform(f)]
-        if eddy_b:
-            e_path = _invert_affine_file(eddy_b[0], eddy_b[0].replace(".mat", "_fwd.mat"))
-            chain_f = [e_path, rigid_f]
+        if ch_b_list is not None:
+            elems_b = list(ch_b_list[li].elements)
+            rig_el_b = next(el for el in elems_b if not is_eddy_transform(el.path))
+            m_rig_f = np.linalg.inv(np.asarray(rig_el_b.matrix, dtype=np.float64))
+            b_rig_f = -m_rig_f @ np.asarray(rig_el_b.offset, dtype=np.float64)
+            rigid_f = rigid_b.replace(".mat", "_fwd.mat")
+            if write_tx:
+                _invert_affine_file(rigid_b, rigid_f)
+            rig_el_f = TransformElement.from_affine(
+                m_rig_f, b_rig_f, kind="affine", path=rigid_f, center=rig_el_b.center
+            )
+            if eddy_b:
+                ed_el_b = next(el for el in elems_b if is_eddy_transform(el.path))
+                m_ed_f = np.linalg.inv(np.asarray(ed_el_b.matrix, dtype=np.float64))
+                b_ed_f = -m_ed_f @ np.asarray(ed_el_b.offset, dtype=np.float64)
+                e_path = eddy_b[0].replace(".mat", "_fwd.mat")
+                if write_tx:
+                    _invert_affine_file(eddy_b[0], e_path)
+                ed_el_f = TransformElement.from_affine(
+                    m_ed_f, b_ed_f, kind="affine", path=e_path, center=ed_el_b.center
+                )
+                chain_f = [e_path, rigid_f]
+                ch_f_obj = TransformChain([ed_el_f, rig_el_f])
+            else:
+                chain_f = [rigid_f]
+                ch_f_obj = TransformChain([rig_el_f])
+            tr_, rot_, T_h = _extract_rigid_parameters_from_element(rig_el_f, 3)
+        else:
+            rigid_f = _invert_affine_file(rigid_b, rigid_b.replace(".mat", "_fwd.mat"))
+            chain_f = [rigid_f]
+            if eddy_b:
+                e_path = _invert_affine_file(eddy_b[0], eddy_b[0].replace(".mat", "_fwd.mat"))
+                chain_f = [e_path, rigid_f]
+            ch_f_obj = TransformChain.from_paths(chain_f)
+            tr_, rot_, T_h = _extract_rigid_parameters(ants.read_transform(rigid_f), 3)
         fwd.append(chain_f)
-        tr_, rot_, T_h = _extract_rigid_parameters(ants.read_transform(rigid_f), 3)
+        chains_f.append(ch_f_obj)
         params.append(np.concatenate([tr_, rot_]))
         homogs.append(T_h)
         jac_f.append(1.0 / float(pe_b["jacobian"][li]) if pe_b is not None else 1.0)
     out = dict(res_b)
-    out["motion_corrected"] = resample_series(
+    mc_out = resample_series(
         img4d_g,
-        [TransformChain.from_paths(c) for c in fwd],
+        chains_f,
         None,
         mean_img,
         jacobian=False,
@@ -112,6 +147,11 @@ def _register_group_backward(img4d_g, mean_img, kw, backend, verbose, ref_intens
         device=kw.get("device"),
         volume_scales=np.asarray(jac_f, dtype=np.float64),
     )
+    out["motion_corrected"] = mc_out
+    out["mean_corrected"] = mean_img.new_image_like(
+        _temporal_mean_nd(mc_out.view() if hasattr(mc_out, "view") else mc_out.numpy()).astype(np.float32)
+    )
+    out["transform_chains"] = chains_f
     out["fwdtransforms"] = fwd
     out["invtransforms"] = [list(c) for c in fwd]
     mp = res_b.motion_parameters
@@ -503,26 +543,53 @@ def _group_offsets(H, groups, idx, com):
     return Y, per_group
 
 
-def _cross_link(fixed, moving, link, *, verbose, device, num_bins, convergence_tol_vox, max_extend_factor):
+def _cross_link(
+    fixed,
+    moving,
+    link,
+    *,
+    verbose,
+    device,
+    num_bins,
+    convergence_tol_vox,
+    max_extend_factor,
+    write_transforms: bool = True,
+):
     """Link of an adjacent pair of group means: ``"registration"`` (robust rigid registration of the corrected means) or
     ``"identity"`` (groups interleaved in time: their raw means share the series' mean head position, so a cross-contrast
     registration would only add its own contrast bias; the remaining offset is the cross-group debias' job)."""
     import os
+    from .transforms import TransformChain, TransformElement
 
     if link == "registration":
         from .robust_affine import robust_affine
 
-        return robust_affine(fixed=fixed, moving=moving, dof="rigid", mode="auto", verbose=verbose, device=device,
-                             num_bins=num_bins, convergence_tol_vox=convergence_tol_vox, max_extend_factor=max_extend_factor,
-                             multi_start=False, return_warped=False)
+        return robust_affine(
+            fixed=fixed,
+            moving=moving,
+            dof="rigid",
+            mode="auto",
+            verbose=verbose,
+            device=device,
+            num_bins=num_bins,
+            convergence_tol_vox=convergence_tol_vox,
+            max_extend_factor=max_extend_factor,
+            multi_start=False,
+            return_warped=False,
+            write_transforms=write_transforms,
+        )
     if link != "identity":
         raise ValueError(f"cross_link entries must be 'registration' or 'identity', got {link!r}")
-    import tempfile
+    if write_transforms:
+        import tempfile
 
-    tx = ants.create_ants_transform(transform_type="AffineTransform", precision="float", dimension=3)
-    path = os.path.join(tempfile.mkdtemp(prefix="syntx_identity_link_"), "identity.mat")
-    ants.write_transform(tx, path)
-    return {"fwdtransforms": [path], "convergence": [], "link": "identity"}
+        tx = ants.create_ants_transform(transform_type="AffineTransform", precision="float", dimension=3)
+        path = os.path.join(tempfile.mkdtemp(prefix="syntx_identity_link_"), "identity.mat")
+        ants.write_transform(tx, path)
+    else:
+        path = "<memory>/identity.mat"
+    el = TransformElement.from_affine(np.eye(3), np.zeros(3), kind="identity", path=path, center=np.zeros(3))
+    return {"fwdtransforms": [path], "fwd_chain": TransformChain([el]), "convergence": [], "link": "identity"}
 
 
 def _pose_matrix(y, com):
@@ -536,7 +603,9 @@ def _pose_matrix(y, com):
     return h
 
 
-def _debias_cross_group_offsets(chains, groups, idx, results, cross, com, outprefix):
+def _debias_cross_group_offsets(
+    chains, groups, idx, results, cross, com, outprefix, *, chain_objs=None, write_transforms: bool = True
+):
     """Per-frame rigid corrections removing the contrast-driven offset of each non-anchor group (see
     ``motion_correct_grouped(cross_group_debias=True)``). Returns ``None`` when no non-anchor group is interleaved
     enough to separate an offset from head motion (fewer than 4 active surround rows); a group that is not keeps its
@@ -544,40 +613,57 @@ def _debias_cross_group_offsets(chains, groups, idx, results, cross, com, outpre
     import os
     import tempfile
 
-    from .motion import _extract_rigid_parameters
+    from .motion import _extract_rigid_parameters, _extract_rigid_parameters_from_element
+    from .transforms import TransformElement
 
     n_frames = len(chains)
-    n_cross = [len(c["fwdtransforms"]) for c in cross]
     H = []
     for i in range(n_frames):
         g = int(groups[i])
         li = int(np.where(idx[g] == i)[0][0])
         n_own = len(results[g].fwdtransforms[li])
-        rigid_chain = chains[i][:-n_own] + [rigid_transform_of(chains[i][-n_own:])]   # crosses + the frame's own rigid (no eddy)
-        h = np.eye(4)
-        for f in rigid_chain:
-            h = _extract_rigid_parameters(ants.read_transform(f), 3)[2] @ h
+        if chain_objs is not None:
+            els_i = list(chain_objs[i].elements)
+            own_els = els_i[-n_own:]
+            rig_el = next(el for el in own_els if not is_eddy_transform(el.path))
+            rigid_els = els_i[:-n_own] + [rig_el]
+            h = np.eye(4)
+            for el in rigid_els:
+                h = _extract_rigid_parameters_from_element(el, 3, default_center=com)[2] @ h
+        else:
+            rigid_chain = chains[i][:-n_own] + [rigid_transform_of(chains[i][-n_own:])]
+            h = np.eye(4)
+            for f in rigid_chain:
+                h = _extract_rigid_parameters(ants.read_transform(f), 3)[2] @ h
         H.append(h)
     H = np.asarray(H)
     est = _group_offsets(H, groups, idx, com)
     if est is None:
         return None
     Y, per_group = est
-    work = os.path.dirname(f"{outprefix}x") if outprefix else tempfile.mkdtemp(prefix="syntx_xgroup_")
-    os.makedirs(work, exist_ok=True)
+    if write_transforms:
+        work = os.path.dirname(f"{outprefix}x") if outprefix else tempfile.mkdtemp(prefix="syntx_xgroup_")
+        os.makedirs(work, exist_ok=True)
+    else:
+        work = "<memory>"
     paths = {}
+    elems = {}
     for i in range(n_frames):
         g = int(groups[i])
         if g not in per_group:          # the anchor, and groups whose offset is not identifiable (left as linked)
             continue
         Hc = _pose_matrix(Y[i] - per_group[g], com)
         corr = np.linalg.inv(H[i]) @ Hc                  # H_new = H @ corr: corr acts on the anchor-space point first
-        tx = ants.create_ants_transform(transform_type="AffineTransform", precision="float", dimension=3)
-        tx.set_parameters(np.concatenate([corr[:3, :3].ravel(), corr[:3, 3]]))
-        tx.set_fixed_parameters(np.zeros(3))
         path = os.path.join(work, f"{os.path.basename(outprefix) if outprefix else ''}xgroup_corr_{i:04d}.mat")
-        ants.write_transform(tx, path)
+        if write_transforms:
+            tx = ants.create_ants_transform(transform_type="AffineTransform", precision="float", dimension=3)
+            tx.set_parameters(np.concatenate([corr[:3, :3].ravel(), corr[:3, 3]]))
+            tx.set_fixed_parameters(np.zeros(3))
+            ants.write_transform(tx, path)
         paths[i] = path
+        elems[i] = TransformElement.from_affine(
+            corr[:3, :3], corr[:3, 3], kind="affine", path=path, center=np.zeros(3)
+        )
     return {
         "method": "surround_tukey_projection_on_group_indicators",
         "offset_mm_rad_by_group": {int(g): v.tolist() for g, v in per_group.items()},
@@ -586,6 +672,7 @@ def _debias_cross_group_offsets(chains, groups, idx, results, cross, com, outpre
         "not_identifiable_groups": [g for g in range(1, len(idx)) if g not in per_group],
         "corrected_frames": sorted(paths),
         "correction_paths": paths,
+        "correction_elems": elems,
     }
 
 
@@ -659,6 +746,7 @@ def motion_correct_grouped(
     slice_axis=None,
     sidecar=None,
     cross_link="registration",
+    write_transforms: bool = True,
     **kwargs,
 ) -> GroupedMotionCorrectionResult:
     """Motion-correct a contrast-heterogeneous series (e.g. DWI: b0 and one group per b-shell) with same-contrast per-frame
@@ -763,9 +851,9 @@ def motion_correct_grouped(
     **kwargs
         Forwarded to ``syntx.motion_correction`` (e.g. ``fd_radius``).
     """
-    from .motion import _extract_rigid_parameters, motion_correction
+    from .motion import _extract_rigid_parameters, _extract_rigid_parameters_from_element, _temporal_mean_nd, motion_correction
     from .robust_affine import robust_affine
-    from .transforms import TransformChain, resample_series
+    from .transforms import TransformChain, apply_transforms as _apply_tx, resample_series
 
     if nuisance_covariates is not None or nuisance_axis is not None:
         warnings.warn(
@@ -847,7 +935,11 @@ def motion_correct_grouped(
     for g in range(n_groups):
         ref_int_g = group_ref_intensities[g]
         # group 0's corrected frames are final outputs; later groups' only feed their mean (resampled once from the originals below)
-        kw = {**kwargs, "interpolator": interp if g == 0 else "linear"} if cfg is not None else dict(kwargs)
+        kw = (
+            {**kwargs, "write_transforms": write_transforms, "interpolator": interp if g == 0 else "linear"}
+            if cfg is not None
+            else {**kwargs, "write_transforms": write_transforms}
+        )
         # Every group writes its own transform files. Frame t of each group would otherwise be written to the same
         # f"{outprefix}batch_{t:04d}.mat", the last group overwriting the others; the chains below are read back from
         # these paths after all groups have run, so group g's frames would be resampled with group g+1's transforms and
@@ -899,7 +991,10 @@ def motion_correct_grouped(
                                           dvars_reference_intensity=ref_int_g, **kw_it)
                 mode_g = f"predicted (iteration {it + 1})"
         if g == 0 and sample_mask_fn is not None and mask_single_pass and n_groups > 1:
-            cmean_0 = means[0].new_image_like(res_g.motion_corrected.numpy().mean(axis=-1).astype(np.float32))
+            cmean_0 = res_g.get("mean_corrected")
+            if cmean_0 is None:
+                mc_v0 = res_g.motion_corrected.view() if hasattr(res_g.motion_corrected, "view") else res_g.motion_corrected.numpy()
+                cmean_0 = means[0].new_image_like(_temporal_mean_nd(mc_v0).astype(np.float32))
             mask_anchor = sample_mask_fn(cmean_0)
             mask_pass = True
         if g >= 1 and mask_anchor is not None:
@@ -911,34 +1006,68 @@ def motion_correct_grouped(
     links = [cross_link] * (n_groups - 1) if isinstance(cross_link, str) else list(cross_link)
     if len(links) != n_groups - 1:
         raise ValueError(f"cross_link has {len(links)} entries for {n_groups - 1} adjacent group pairs")
-    cmeans = [
-        means[g].new_image_like(results[g].motion_corrected.numpy().mean(axis=-1).astype(np.float32))
-        for g in range(n_groups)
+
+    def _result_mean_3d(g_idx: int) -> ants.ANTsImage:
+        m_img = results[g_idx].get("mean_corrected")
+        if m_img is not None:
+            return m_img
+        mc_v = results[g_idx].motion_corrected.view() if hasattr(results[g_idx].motion_corrected, "view") else results[g_idx].motion_corrected.numpy()
+        return means[g_idx].new_image_like(_temporal_mean_nd(mc_v).astype(np.float32))
+
+    def _cross_elems(c_dict: dict) -> list:
+        fc = c_dict.get("fwd_chain")
+        if fc is not None:
+            return list(fc.elements)
+        return list(TransformChain.from_paths(c_dict["fwdtransforms"]).elements)
+
+    cmeans = [_result_mean_3d(g) for g in range(n_groups)]
+    cross = [
+        _cross_link(
+            cmeans[g - 1],
+            cmeans[g],
+            links[g - 1],
+            verbose=verbose,
+            device=kwargs.get("device"),
+            num_bins=cross_num_bins,
+            convergence_tol_vox=kwargs.get("convergence_tol_vox", 0.05),
+            max_extend_factor=kwargs.get("max_extend_factor", 4),
+            write_transforms=write_transforms,
+        )
+        for g in range(1, n_groups)
     ]
-    cross = [_cross_link(cmeans[g - 1], cmeans[g], links[g - 1], verbose=verbose, device=kwargs.get("device"),
-                         num_bins=cross_num_bins, convergence_tol_vox=kwargs.get("convergence_tol_vox", 0.05),
-                         max_extend_factor=kwargs.get("max_extend_factor", 4)) for g in range(1, n_groups)]
 
     info, components = offset_identifiable(groups)
     root_prefix: dict[int, list] = {0: []}
+    root_prefix_elems: dict[int, list] = {0: []}
     for comp in components:
         r = comp[0]
         if r == 0:
             continue
         prev_root = info.get(r - 1, {}).get("root", 0)
         root_prefix[r] = list(root_prefix.get(prev_root, [])) + list(cross[r - 1]["fwdtransforms"])
+        root_prefix_elems[r] = list(root_prefix_elems.get(prev_root, [])) + _cross_elems(cross[r - 1])
 
     # Second pass on the direction-dependent groups with the metric restricted to the caller's mask (anchor space ->
     # each group's mean space through the inverse cross chain); the cross registrations are then recomputed.
     if sample_mask_fn is not None and n_groups > 1 and not mask_single_pass:
         mask_anchor = sample_mask_fn(cmeans[0])
         for g in range(1, n_groups):
-            chain_paths = list(root_prefix.get(info[g]["root"], []))
-            if not chain_paths:
+            chain_elems_g = list(root_prefix_elems.get(info[g]["root"], []))
+            if not chain_elems_g or all(el.kind == "identity" for el in chain_elems_g):
                 mask_g = mask_anchor
-            else:
+            elif write_transforms:
+                chain_paths = list(root_prefix.get(info[g]["root"], []))
                 mask_g = ants.apply_transforms(fixed=cmeans[g], moving=mask_anchor, transformlist=chain_paths,
                                                whichtoinvert=[True] * len(chain_paths), interpolator="nearestNeighbor")
+            else:
+                inv_ch = TransformChain(chain_elems_g).inverse()
+                mask_g = _apply_tx(
+                    fixed=cmeans[g],
+                    moving=mask_anchor,
+                    transformlist=inv_ch,
+                    interpolator="nearestNeighbor",
+                    device=kwargs.get("device"),
+                )
             kw2 = dict(group_kw[g])
             kw2["sample_mask"] = mask_g
             if kw2.get("outprefix") is not None:
@@ -947,26 +1076,45 @@ def motion_correct_grouped(
                                            dvars_reference_intensity=group_ref_intensities[g], **kw2)
             reference_modes[g] = reference_modes[g] + " + masked metric"
         mask_pass = True
-        cmeans = [
-            means[g].new_image_like(results[g].motion_corrected.numpy().mean(axis=-1).astype(np.float32))
-            for g in range(n_groups)
+        cmeans = [_result_mean_3d(g) for g in range(n_groups)]
+        cross = [
+            _cross_link(
+                cmeans[g - 1],
+                cmeans[g],
+                links[g - 1],
+                verbose=verbose,
+                device=kwargs.get("device"),
+                num_bins=cross_num_bins,
+                convergence_tol_vox=kwargs.get("convergence_tol_vox", 0.05),
+                max_extend_factor=kwargs.get("max_extend_factor", 4),
+                write_transforms=write_transforms,
+            )
+            for g in range(1, n_groups)
         ]
-        cross = [_cross_link(cmeans[g - 1], cmeans[g], links[g - 1], verbose=verbose, device=kwargs.get("device"),
-                             num_bins=cross_num_bins, convergence_tol_vox=kwargs.get("convergence_tol_vox", 0.05),
-                             max_extend_factor=kwargs.get("max_extend_factor", 4)) for g in range(1, n_groups)]
         root_prefix = {0: []}
+        root_prefix_elems = {0: []}
         for comp in components:
             r = comp[0]
             if r == 0:
                 continue
             prev_root = info.get(r - 1, {}).get("root", 0)
             root_prefix[r] = list(root_prefix.get(prev_root, [])) + list(cross[r - 1]["fwdtransforms"])
+            root_prefix_elems[r] = list(root_prefix_elems.get(prev_root, [])) + _cross_elems(cross[r - 1])
 
     chains: list = [None] * n_frames
+    chain_objs: list[TransformChain] = [TransformChain([])] * n_frames
     for g in range(n_groups):
         pre = list(root_prefix.get(info[g]["root"], []))
+        pre_el = list(root_prefix_elems.get(info[g]["root"], []))
+        res_tc = results[g].get("transform_chains")
         for li, gi in enumerate(idx[g]):
             chains[gi] = pre + list(results[g].fwdtransforms[li])
+            own_el = (
+                list(res_tc[li].elements)
+                if res_tc is not None
+                else list(TransformChain.from_paths(results[g].fwdtransforms[li]).elements)
+            )
+            chain_objs[gi] = TransformChain(pre_el + own_el)
 
     # Series-level Jenkinson FD in acquisition order: every frame's total rigid transform in group 0's space
     # (a point maps through cross_1 ... cross_g, then the frame's own transform: H = H_own @ H_cross_g @ ... @ H_cross_1).
@@ -985,10 +1133,22 @@ def motion_correct_grouped(
 
     cross_group_offset = None
     if cross_group_debias and n_groups > 1:
-        cross_group_offset = _debias_cross_group_offsets(chains, groups, idx, results, cross, com, kwargs.get("outprefix"))
+        cross_group_offset = _debias_cross_group_offsets(
+            chains,
+            groups,
+            idx,
+            results,
+            cross,
+            com,
+            kwargs.get("outprefix"),
+            chain_objs=chain_objs,
+            write_transforms=write_transforms,
+        )
         if cross_group_offset is not None:
+            corr_elems = cross_group_offset.pop("correction_elems")
             for gi, corr_path in cross_group_offset.pop("correction_paths").items():
                 chains[gi] = [corr_path] + chains[gi]   # first in the chain: acts on the anchor-space point first
+                chain_objs[gi] = TransformChain([corr_elems[gi]] + list(chain_objs[gi].elements))
 
     ref_shape3d = tuple(int(s) for s in means[0].shape[:3])
     out_tzyx = np.empty((n_frames, ref_shape3d[2], ref_shape3d[1], ref_shape3d[0]), dtype=np.float32)
@@ -1006,7 +1166,10 @@ def motion_correct_grouped(
             gi_int = int(gi)
             if pe_g is not None:
                 vol_scales[gi_int] = float(pe_g["jacobian"][li])
-            if (g == 0 or interp_is_linear) and len(chains[gi_int]) == len(results[g].fwdtransforms[li]):
+            n_own_li = len(results[g].fwdtransforms[li])
+            pre_elems_li = list(chain_objs[gi_int].elements[:-n_own_li]) if n_own_li > 0 else list(chain_objs[gi_int].elements)
+            pre_is_identity = len(pre_elems_li) == 0 or all(el.kind == "identity" for el in pre_elems_li)
+            if (g == 0 or interp_is_linear) and pre_is_identity:
                 out_tzyx[gi_int] = mc_views_tzyx[g][li]
             else:
                 todo_gi.append(gi_int)
@@ -1020,7 +1183,7 @@ def motion_correct_grouped(
         )
         res_todo = resample_series(
             todo_4d,
-            [TransformChain.from_paths(chains[gi_int]) for gi_int in todo_gi],
+            [chain_objs[gi_int] for gi_int in todo_gi],
             None,
             means[0],
             jacobian=False,
@@ -1028,7 +1191,7 @@ def motion_correct_grouped(
             device=kwargs.get("device"),
             volume_scales=vol_scales[todo_gi],
         )
-        out_tzyx[todo_gi] = res_todo.numpy().T
+        out_tzyx[todo_gi] = (res_todo.view() if hasattr(res_todo, "view") else res_todo.numpy()).T
     dir4_out = np.eye(4, dtype=float)
     dir4_out[:3, :3] = np.asarray(ants.get_direction(means[0]), dtype=float)[:3, :3]
     motion_corrected = ants.from_numpy(
@@ -1038,7 +1201,10 @@ def motion_correct_grouped(
         direction=dir4_out,
     )
 
-    mats = [[_extract_rigid_parameters(ants.read_transform(f), 3)[2] for f in chain] for chain in chains]
+    mats = [
+        [_extract_rigid_parameters_from_element(el, 3, default_center=com)[2] for el in chain_objs[i].elements]
+        for i in range(n_frames)
+    ]
     # index of the frame's own rigid within its chain (by name: the own part is [rigid] or [rigid, eddy])
     own_rigid_idx = []
     for i in range(n_frames):
@@ -1214,6 +1380,7 @@ def motion_correct_grouped(
     out["cross_converged"] = [bool(all(rec["converged"] for rec in c.get("convergence", []) if rec.get("path") == c.get("init_candidate") and rec.get("level", 1) == 1)) for c in cross]
     out["cross_link"] = list(links)
     out["fwdtransforms"] = chains
+    out["transform_chains"] = chain_objs
     out["group_results"] = results
     out["group_indices"] = idx
     out["group_means"] = cmeans

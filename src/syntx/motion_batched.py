@@ -1754,6 +1754,7 @@ def batched_rigid_register_pass(
     pe_b0_split: bool = False,
     slice_axis: Optional[int] = None,
     _moving_zyx: Optional[np.ndarray] = None,
+    write_transforms: bool = True,
 ):
     """Rigidly register every frame in ``moving_imgs`` to the same ``reference_img``, in one
     or more batched optimisations, optionally with a per-frame eddy-current (phase-encode affine) term whose
@@ -1819,6 +1820,7 @@ def batched_rigid_register_pass(
             design_levels=design_levels, design_model_live=design_model_live, surround_scale=surround_scale, surround_form=surround_form,
             design_gauge=design_gauge, pose_shrinkage=pose_shrinkage, frame_gain=frame_gain,
             pe_b0_split=pe_b0_split, slice_axis=slice_axis, _moving_zyx=_moving_zyx,
+            write_transforms=write_transforms,
         )
         return out if return_pe_affine else out[:3]
 
@@ -1861,6 +1863,7 @@ def batched_rigid_register_pass(
             pose_shrinkage=pose_shrinkage, frame_gain=frame_gain,
             pe_b0_split=pe_b0_split, slice_axis=slice_axis,
             _moving_zyx=None if _moving_zyx is None else _moving_zyx[start:start + chunk_size],
+            write_transforms=write_transforms,
         )
         fwd_all.extend(fwd_c)
         inv_all.extend(inv_c)
@@ -1965,6 +1968,7 @@ def _batched_rigid_register_pass_core(
     pe_b0_split: bool = False,
     slice_axis: Optional[int] = None,
     _moving_zyx: Optional[np.ndarray] = None,
+    write_transforms: bool = True,
 ) -> Tuple[List[List[str]], List[List[str]], float, Optional[dict]]:
     """
     Rigidly register every frame in ``moving_imgs`` to the same ``reference_img`` in one
@@ -3612,7 +3616,9 @@ def _batched_rigid_register_pass_core(
 
     elapsed = time.time() - t0
 
-    if outprefix is None:
+    if not write_transforms:
+        prefix = outprefix if outprefix is not None else "<memory>/vol"
+    elif outprefix is None:
         work_dir = tempfile.mkdtemp(prefix="syntx_batched_moco_")
         prefix = os.path.join(work_dir, "vol")
     else:
@@ -3770,21 +3776,23 @@ def _batched_rigid_register_pass_core(
         "a": (np.asarray(a_np, dtype=np.float64).copy() if has_eddy else None),
     }
     for b in range(B):
-        tx = ants.create_ants_transform(transform_type="AffineTransform", precision="float", dimension=3)
-        tx.set_parameters(np.concatenate([R_final[b].flatten(), t_final[b]]))
-        tx.set_fixed_parameters(com_f)
         tx_path = f"{prefix}{b:04d}.mat"
-        ants.write_transform(tx, tx_path)
+        if write_transforms:
+            tx = ants.create_ants_transform(transform_type="AffineTransform", precision="float", dimension=3)
+            tx.set_parameters(np.concatenate([R_final[b].flatten(), t_final[b]]))
+            tx.set_fixed_parameters(com_f)
+            ants.write_transform(tx, tx_path)
         chain = [tx_path]
         if has_eddy and np.any(a_np[b] != 0):
             # y' = M (y - c) + c + T with M = I + p a^T (a = shears/scale), T = p a0; applied AFTER the rigid, so it is
             # listed after it (a transform list acts on the point first-listed first; see ``rigid_transform_of``)
-            M = np.eye(3) + np.outer(p_np, a_np[b, 1:4])
-            te = ants.create_ants_transform(transform_type="AffineTransform", precision="float", dimension=3)
-            te.set_parameters(np.concatenate([M.flatten(), p_np * a_np[b, 0]]))
-            te.set_fixed_parameters(com_f)
             te_path = f"{prefix}{b:04d}{EDDY_SUFFIX}"
-            ants.write_transform(te, te_path)
+            if write_transforms:
+                M = np.eye(3) + np.outer(p_np, a_np[b, 1:4])
+                te = ants.create_ants_transform(transform_type="AffineTransform", precision="float", dimension=3)
+                te.set_parameters(np.concatenate([M.flatten(), p_np * a_np[b, 0]]))
+                te.set_fixed_parameters(com_f)
+                ants.write_transform(te, te_path)
             chain = [tx_path, te_path]
         fwd_transforms.append(chain)
         inv_transforms.append(list(chain))
