@@ -331,6 +331,57 @@ def _rotation_matrix_2d(theta: torch.Tensor) -> torch.Tensor:
     ])
 
 
+def _batched_rodrigues_3d(omega: torch.Tensor) -> torch.Tensor:
+    """Differentiable batched Rodrigues ``so(3) -> SO(3)`` for ``omega`` ``(M, 3) -> (M, 3, 3)``."""
+    theta_sq = (omega * omega).sum(dim=-1)
+    small = theta_sq < 1e-8
+    theta_sq_safe = torch.where(small, torch.ones_like(theta_sq), theta_sq)
+    theta_safe = torch.sqrt(theta_sq_safe)
+    c1 = torch.where(small, 1.0 - theta_sq * (1.0 / 6.0), torch.sin(theta_safe) / theta_safe)
+    c2 = torch.where(small, 0.5 - theta_sq * (1.0 / 24.0), (1.0 - torch.cos(theta_safe)) / theta_sq_safe)
+
+    z = torch.zeros_like(theta_sq)
+    w0, w1, w2 = omega[:, 0], omega[:, 1], omega[:, 2]
+    K = torch.stack(
+        [
+            torch.stack([z, -w2, w1], dim=-1),
+            torch.stack([w2, z, -w0], dim=-1),
+            torch.stack([-w1, w0, z], dim=-1),
+        ],
+        dim=-2,
+    )
+    eye = torch.eye(3, device=omega.device, dtype=omega.dtype).unsqueeze(0)
+    return eye + c1[:, None, None] * K + c2[:, None, None] * torch.bmm(K, K)
+
+
+def _batched_path_matrices_3d(
+    omega: torch.Tensor,
+    B: torch.Tensor,
+    scale: torch.Tensor,
+    shear: torch.Tensor,
+    dof: str,
+) -> torch.Tensor:
+    """Vectorized 3-D affine matrices matching ``_AffinePath.matrix`` across ``M`` paths."""
+    R = _batched_rodrigues_3d(omega)
+    A = torch.bmm(R, B)
+    if dof == 'affine':
+        s_vec = torch.exp(torch.clamp(scale, -0.4, 0.4))
+        A = A * s_vec.unsqueeze(1)
+        z = torch.zeros_like(shear[:, 0])
+        one = torch.ones_like(z)
+        sh0, sh1, sh2 = shear[:, 0], shear[:, 1], shear[:, 2]
+        Sh = torch.stack(
+            [
+                torch.stack([one, sh0, sh1], dim=-1),
+                torch.stack([z, one, sh2], dim=-1),
+                torch.stack([z, z, one], dim=-1),
+            ],
+            dim=-2,
+        )
+        A = torch.bmm(A, Sh)
+    return A
+
+
 def compute_fov_center(img_ants: ants.ANTsImage) -> np.ndarray:
     """
     Computes geometric physical center (midpoint of field of view) of an ANTsImage.
@@ -359,6 +410,10 @@ def _phase_correlation_translation_candidates(
     moving: ants.ANTsImage,
     topk: int = 3,
     target_size: int = 64,
+    *,
+    fixed_norm: ants.ANTsImage = None,
+    moving_norm: ants.ANTsImage = None,
+    _fixed_target=None,
 ) -> list:
     """
     FFT-based phase correlation: a second, INDEPENDENT translation-init candidate generator
@@ -393,9 +448,14 @@ def _phase_correlation_translation_candidates(
 
     from syntx.core.utils import normalize_image
     from .pyramid import warp_to_moving_norm
-    fn = normalize_image(fixed, method='auto', force=True)
-    mn = normalize_image(moving, method='auto', force=True)
-    fov_f = np.asarray(compute_fov_center(fn), dtype=np.float64)
+    fn = fixed_norm if fixed_norm is not None else (
+        _fixed_target.affine_norm_image if _fixed_target is not None else normalize_image(fixed, method='auto', force=True)
+    )
+    mn = moving_norm if moving_norm is not None else normalize_image(moving, method='auto', force=True)
+    fov_f = np.asarray(
+        _fixed_target.affine_support['fov_f'] if _fixed_target is not None else compute_fov_center(fn),
+        dtype=np.float64,
+    )
     fov_m = np.asarray(compute_fov_center(mn), dtype=np.float64)
     t_fov = fov_m - fov_f
 
@@ -411,14 +471,7 @@ def _phase_correlation_translation_candidates(
     dir_f = np.asarray(fn.direction, dtype=np.float64).reshape(3, 3)
 
     # Anti-alias through the central pyramid before sampling onto the common physical-frame FFT box
-    lvl_f = build_pyramid(
-        image_to_tensor(fn, device=dev, to_zyx=True),
-        fn.spacing,
-        [max(1.0, 0.5 * sp_iso / max(sp_min_fn, 1e-6))],
-        policy='mm_iso',
-        origin=fn.origin,
-        direction=fn.direction,
-    )[0]
+    factor_f = max(1.0, 0.5 * sp_iso / max(sp_min_fn, 1e-6))
     lvl_m = build_pyramid(
         image_to_tensor(mn, device=dev, to_zyx=True),
         mn.spacing,
@@ -448,7 +501,23 @@ def _phase_correlation_translation_candidates(
         feat = 0.35 * u + 0.65 * gmag
         return feat * _hann_3d(u.shape[2:], dev)
 
-    t_f_tap = _modality_invariant_feature(lvl_f)
+    pc_cache = getattr(_fixed_target, '_phase_corr_cache', None) if _fixed_target is not None else None
+    lvl_key = (int(target_size), float(factor_f))
+    cached_lvl = pc_cache.get(lvl_key) if pc_cache is not None else None
+    if cached_lvl is not None:
+        lvl_f, t_f_tap = cached_lvl
+    else:
+        lvl_f = build_pyramid(
+            image_to_tensor(fn, device=dev, to_zyx=True),
+            fn.spacing,
+            [factor_f],
+            policy='mm_iso',
+            origin=fn.origin,
+            direction=fn.direction,
+        )[0]
+        t_f_tap = _modality_invariant_feature(lvl_f)
+        if pc_cache is not None and len(pc_cache) < 16:
+            pc_cache[lvl_key] = (lvl_f, t_f_tap)
     t_m_tap = _modality_invariant_feature(lvl_m)
 
     axes_zyx = [torch.arange(n, dtype=torch.float32, device=dev) - 0.5 * (n - 1.0) for n in reversed(n_xyz)]
@@ -456,15 +525,20 @@ def _phase_correlation_translation_candidates(
     rel_xyz = torch.stack(list(reversed(mesh_zyx)), dim=-1) * torch.tensor(sp_xyz, dtype=torch.float32, device=dev)
     offsets_phys = rel_xyz @ torch.tensor(dir_f, dtype=torch.float32, device=dev).t()
 
-    pts_f = offsets_phys + torch.tensor(fov_f, dtype=torch.float32, device=dev)
+    fft_key = ("fft", int(target_size), float(factor_f), n_xyz, sp_xyz.tobytes())
+    F_fixed = pc_cache.get(fft_key) if pc_cache is not None else None
+    if F_fixed is None:
+        pts_f = offsets_phys + torch.tensor(fov_f, dtype=torch.float32, device=dev)
+        grid_f = warp_to_moving_norm(pts_f, lvl_f).unsqueeze(0)
+        ft_c = F.grid_sample(t_f_tap, grid_f, mode='bilinear', padding_mode='zeros', align_corners=True)[0, 0]
+        F_fixed = torch.fft.rfftn(ft_c)
+        if pc_cache is not None and len(pc_cache) < 16:
+            pc_cache[fft_key] = F_fixed
     pts_m = offsets_phys + torch.tensor(fov_m, dtype=torch.float32, device=dev)
-    grid_f = warp_to_moving_norm(pts_f, lvl_f).unsqueeze(0)
     grid_m = warp_to_moving_norm(pts_m, lvl_m).unsqueeze(0)
-    ft_c = F.grid_sample(t_f_tap, grid_f, mode='bilinear', padding_mode='zeros', align_corners=True)[0, 0]
     mt_c = F.grid_sample(t_m_tap, grid_m, mode='bilinear', padding_mode='zeros', align_corners=True)[0, 0]
 
-    shape_p = ft_c.shape
-    F_fixed = torch.fft.rfftn(ft_c)
+    shape_p = tuple(int(n) for n in reversed(n_xyz))
     F_moving = torch.fft.rfftn(mt_c, dim=(-3, -2, -1))
     Rspec = F_fixed * torch.conj(F_moving)
     # SCOT / generalized phase correlation (alpha=0.5) suppresses slab cutoff ringing while sharpening organ peaks
@@ -1719,6 +1793,19 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
                 valid_lev = valid_lev.to(device=device_obj, dtype=torch.bool).reshape(fmask.shape)
         # prebuilt once per level (the constants are not rebuilt in the objective's thousands of calls)
         warp_mov = prebuild_warp(moving.origin, moving.direction, moving.spacing, f_mov, o_mov, mi_lev.shape[2:], device_obj)
+        mov_idx_affine = None
+        if dim == 3:
+            dir_inv_m = np.linalg.inv(np.asarray(moving.direction, dtype=np.float64).reshape(3, 3))
+            sp_m_np = np.asarray(moving.spacing[:3], dtype=np.float64)
+            f_m_np = np.asarray(f_mov[:3], dtype=np.float64)
+            o_m_np = np.asarray(o_mov[:3], dtype=np.float64)
+            orig_m_np = np.asarray(moving.origin[:3], dtype=np.float64)
+            m_mov_idx_np = dir_inv_m / (sp_m_np[:, None] * f_m_np[:, None])
+            b_mov_idx_np = -(m_mov_idx_np @ orig_m_np) - (o_m_np / f_m_np)
+            mov_idx_affine = (
+                torch.as_tensor(m_mov_idx_np, dtype=torch.float32, device=device_obj),
+                torch.as_tensor(b_mov_idx_np, dtype=torch.float32, device=device_obj),
+            )
         fi_mind_lev = mi_mind_lev = None
         if use_mind_guidance:
             with torch.no_grad():
@@ -1735,7 +1822,8 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
                      fi_mind=fi_mind_lev, mi_mind=mi_mind_lev,
                      lvl_sp_min=min(float(f_fix[i]) * float(fixed.spacing[i]) for i in range(dim)),
                      shape=shape_zyx, phys=phys_xyz,
-                     mask=fmask, valid=valid_lev, points=None, level=level, warp=warp_mov)
+                     mask=fmask, valid=valid_lev, points=None, level=level, warp=warp_mov,
+                     mov_idx_affine=mov_idx_affine)
         # Determine sampling percentage for this level:
         stage_samplings = [s.get('sampling') for s in schedule if int(s['level']) == level and s.get('sampling') is not None]
         level_sampling = stage_samplings[0] if stage_samplings else sampling_percentage
@@ -1862,7 +1950,8 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
         )
 
     from .core.losses import box_lncc_loss_nd
-    _fw_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]] = {}
+    from .core.losses.mutual_information import _extract_sparse4_from_fixed_weights
+    _fw_cache: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]] = {}
 
     def _get_cached_subset_and_fw(level: int, full: bool, samp_val):
         e = pyr[level]
@@ -1889,13 +1978,40 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
                 if fv_mind is not None:
                     fv_mind = fv_mind[:, idx]
         fw = None
+        fi_idx4 = None
+        fi_w4 = None
         if fixed_range is not None:
             fr = fixed_range if not isinstance(fixed_range[0], (int, float)) else (fixed_range, fixed_range)
             min_j, max_j = float(fr[1][0]), float(fr[1][1])
-            with torch.no_grad():
-                y_sc = (fv.to(torch.float32) - min_j) / (max_j - min_j + 1e-8) * 2.0 - 1.0
-                fw = parzen_weights(y_sc, num_bins=num_bins, min_val=-1.0, max_val=1.0, pad=2.0)
-        out_c = (phys_p, fv, fv_mind, fw)
+            ft_fw_cache = getattr(_fixed_target, '_affine_fw_cache', None) if (_fixed_target is not None and key[1] == 0 and _level_builder is None) else None
+            fw_ckey = None
+            if ft_fw_cache is not None:
+                fw_ckey = (
+                    int(level),
+                    bool(aniso_f or aniso_m),
+                    round(float(smooth_sigma_per_level), 6),
+                    int(max_pyramid_voxels),
+                    int(valid_margin_slices),
+                    round(float(fg_level), 6),
+                    str(mask_mode),
+                    str(sample_weighting),
+                    int(num_bins),
+                    round(min_j, 6),
+                    round(max_j, 6),
+                    str(device_obj),
+                )
+                cached_fw_t = ft_fw_cache.get(fw_ckey)
+                if cached_fw_t is not None and int(cached_fw_t[0].shape[0]) == int(fv.numel()):
+                    fw, fi_idx4, fi_w4 = cached_fw_t
+            if fw is None:
+                with torch.no_grad():
+                    y_sc = (fv.to(torch.float32) - min_j) / (max_j - min_j + 1e-8) * 2.0 - 1.0
+                    fw = parzen_weights(y_sc, num_bins=num_bins, min_val=-1.0, max_val=1.0, pad=2.0)
+                if dim == 3 and 6 <= int(num_bins) <= 64 and fw.device.type in ('mps', 'cuda'):
+                    fi_idx4, fi_w4 = _extract_sparse4_from_fixed_weights(fw)
+                if ft_fw_cache is not None and fw_ckey is not None and len(ft_fw_cache) < 32:
+                    ft_fw_cache[fw_ckey] = (fw, fi_idx4, fi_w4)
+        out_c = (phys_p, fv, fv_mind, fw, fi_idx4, fi_w4)
         _fw_cache[key] = out_c
         return out_c
 
@@ -1911,19 +2027,66 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
     )
 
     def objective_batched_matrices(A_m: torch.Tensor, t_m: torch.Tensor, level: int, full: bool = False, sampling: float = None, reg_terms=None) -> torch.Tensor:
+        from .core.kernels import rigid_sample_mattes_mi_3d
         from .core.losses.mutual_information import batched_mattes_mi_loss_shared_fixed
         e = pyr[level]
         samp = sampling_percentage if sampling is None else sampling
-        phys_p, _, _, fw = _get_cached_subset_and_fw(level, full, samp)
+        phys_p, _, _, fw, fi_idx4, fi_w4 = _get_cached_subset_and_fw(level, full, samp)
         m_sz = int(A_m.shape[0])
         n_pts = int(phys_p.shape[0])
         teff_m = t_m + C_phys.unsqueeze(0) - torch.matmul(A_m, C_phys)
+        fr0 = fixed_range[0] if not isinstance(fixed_range[0], (int, float)) else fixed_range
+        min_i, max_i = float(fr0[0]), float(fr0[1])
+
+        if (
+            not torch.is_grad_enabled()
+            and fi_idx4 is not None
+            and fi_w4 is not None
+            and e.get('mov_idx_affine') is not None
+            and 6 <= int(num_bins) <= 64
+            and e['mi'].dtype == torch.float32
+            and min(int(d) for d in e['mi'].shape[2:]) >= 2
+            and phys_p.device.type in ('mps', 'cuda')
+            and m_sz > 0
+            and n_pts > 0
+        ):
+            M_mov_idx, b_mov_idx = e['mov_idx_affine']
+            A_idx = torch.matmul(M_mov_idx.unsqueeze(0), A_m.detach())
+            c_idx = torch.matmul(teff_m.detach(), M_mov_idx.t()) + b_mov_idx.unsqueeze(0)
+            res_fused = rigid_sample_mattes_mi_3d(
+                e['mi'],
+                phys_p,
+                A_idx.unsqueeze(0),
+                c_idx.unsqueeze(0),
+                fi_idx4,
+                fi_w4,
+                num_bins=int(num_bins),
+                lo=min_i,
+                inv_span2_b=float(2.0 / (max_i - min_i + 1e-8)),
+                min_val=-1.0,
+                max_val=1.0,
+                pad=2.0,
+                return_overlap_stats=True,
+            )
+            if res_fused is not None:
+                losses_f, smooth_in_f, oob_relu_f = res_fused
+                losses_m = losses_f.squeeze(0)
+                smooth_in_m = smooth_in_f.squeeze(0)
+                oob_relu_m = oob_relu_f.squeeze(0)
+                if reg_terms is not None:
+                    losses_m = losses_m + reg_terms
+                ov_req = 0.84 * expected_ov if (is_internal_fov_pair or has_slab_asymmetry) else 0.65 * expected_ov
+                ov_def_m = F.relu(ov_req - smooth_in_m)
+                ov_w = 3.5 if (is_internal_fov_pair or has_slab_asymmetry) else 1.8
+                has_def_m = (ov_def_m.detach() > 0.0).to(losses_m.dtype)
+                losses_m = losses_m + ov_w * ov_def_m + (0.05 * has_def_m) * oob_relu_m
+                return losses_m
+
         y_phys_m = torch.matmul(phys_p.unsqueeze(0), A_m.transpose(1, 2)) + teff_m.unsqueeze(1)
         y_m = e['warp'](y_phys_m.reshape(-1, 3)).view(m_sz, n_pts, 3)
         w_m = F.grid_sample(
             e['mi'], y_m.view(1, 1, m_sz, n_pts, 3), mode='bilinear', padding_mode='zeros', align_corners=True
         ).view(m_sz, n_pts)
-        fr0 = fixed_range[0] if not isinstance(fixed_range[0], (int, float)) else fixed_range
         losses_m = batched_mattes_mi_loss_shared_fixed(w_m, fw, num_bins=num_bins, fixed_range=fr0)
         if reg_terms is not None:
             losses_m = losses_m + reg_terms
@@ -1955,7 +2118,7 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
         samp = sampling_percentage if sampling is None else sampling
         A = path.matrix(dof)
         teff = path.t + C_phys - A @ C_phys
-        phys_p, fv, fv_mind, fw = _get_cached_subset_and_fw(level, full, samp)
+        phys_p, fv, fv_mind, fw, _, _ = _get_cached_subset_and_fw(level, full, samp)
         y = e['warp'](phys_p @ A.t() + teff)
         grid = y.reshape(1, 1, *([1] * (dim - 2)), -1, dim) if dim == 3 else y.reshape(1, 1, -1, dim)
         w = F.grid_sample(e['mi'], grid, mode='bilinear', padding_mode='zeros', align_corners=True).reshape(-1)
@@ -2046,7 +2209,14 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
     t_phase_corr = []
     if multi_start and dim == 3:
         try:
-            t_phase_corr = _phase_correlation_translation_candidates(fixed, moving, topk=3)
+            t_phase_corr = _phase_correlation_translation_candidates(
+                fixed,
+                moving,
+                topk=3,
+                fixed_norm=fixed_norm,
+                moving_norm=moving_norm,
+                _fixed_target=_fixed_target,
+            )
         except Exception as e:
             logger.warning("robust_affine: phase-correlation candidate generation failed (%s); "
                             "continuing with CoM candidates only", e)
@@ -2536,37 +2706,51 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
 
         best_losses = torch.full((m_p,), float('inf'), device=device_obj, dtype=torch.float32)
         have_best = torch.zeros((m_p,), device=device_obj, dtype=torch.bool)
-        best_states = [{n: getattr(p_, n).detach().clone() for n in ('t', 'omega', 'scale', 'shear')} for p_ in paths_list]
+        B_m = torch.stack([p_.B for p_ in paths_list], dim=0)
+        w_scale_m = torch.stack([p_.w_scale for p_ in paths_list], dim=0) if paths_list[0].w_scale is not None else None
+        w_shear_m = torch.stack([p_.w_shear for p_ in paths_list], dim=0) if paths_list[0].w_shear is not None else None
+        best_t = torch.stack([p_.t.detach() for p_ in paths_list], dim=0).clone()
+        best_omega = torch.stack([p_.omega.detach() for p_ in paths_list], dim=0).clone()
+        best_scale = torch.stack([p_.scale.detach() for p_ in paths_list], dim=0).clone()
+        best_shear = torch.stack([p_.shear.detach() for p_ in paths_list], dim=0).clone()
         need_reg = (eff_lambda_shear > 0 or eff_lambda_scale > 0) and dof == 'affine'
+
+        def _batched_eval_inputs():
+            t_m = torch.stack([p_.t for p_ in paths_list], dim=0)
+            om_m = torch.stack([p_.omega for p_ in paths_list], dim=0)
+            sc_m = torch.stack([p_.scale for p_ in paths_list], dim=0)
+            sh_m = torch.stack([p_.shear for p_ in paths_list], dim=0)
+            A_m = _batched_path_matrices_3d(om_m, B_m, sc_m, sh_m, dof)
+            if need_reg:
+                sc_s = (w_scale_m * sc_m.square()).sum(dim=-1) if w_scale_m is not None else sc_m.square().sum(dim=-1)
+                sh_s = (w_shear_m * sh_m.square()).sum(dim=-1) if w_shear_m is not None else sh_m.square().sum(dim=-1)
+                reg_m = eff_lambda_scale * sc_s + eff_lambda_shear * sh_s
+            else:
+                reg_m = None
+            return A_m, t_m, om_m, sc_m, sh_m, reg_m
 
         done = 0
         last_check = 0
         for it in range(iters_int):
             opt.zero_grad(set_to_none=True)
-            A_m = torch.stack([p_.matrix(dof) for p_ in paths_list], dim=0)
-            t_m = torch.stack([p_.t for p_ in paths_list], dim=0)
-            reg_m = (
-                torch.stack([p_.regularization_loss(dof, lambda_shear=eff_lambda_shear, lambda_scale=eff_lambda_scale) for p_ in paths_list], dim=0)
-                if need_reg
-                else None
-            )
+            A_m, t_m, om_m, sc_m, sh_m, reg_m = _batched_eval_inputs()
             losses_m = objective_batched_matrices(A_m, t_m, level, full=use_full, sampling=samp, reg_terms=reg_m)
             with torch.no_grad():
                 ld = losses_m.detach().to(torch.float32)
                 imp = torch.isfinite(ld) & (ld < best_losses)
                 have_best = have_best | imp
                 best_losses = torch.where(imp, ld, best_losses)
-                for idx_p, p_ in enumerate(paths_list):
-                    imp_i = imp[idx_p]
-                    for n, buf in best_states[idx_p].items():
-                        torch.where(imp_i, getattr(p_, n).detach(), buf, out=buf)
+                imp2 = imp.unsqueeze(1)
+                best_t = torch.where(imp2, t_m.detach(), best_t)
+                best_omega = torch.where(imp2, om_m.detach(), best_omega)
+                best_scale = torch.where(imp2, sc_m.detach(), best_scale)
+                best_shear = torch.where(imp2, sh_m.detach(), best_shear)
             losses_m.sum().backward()
             opt.step()
             if sched is not None:
                 sched.step()
-            for idx_p, p_ in enumerate(paths_list):
+            for p_ in paths_list:
                 p_.clamp_()
-                last_loss[p_.name] = losses_m[idx_p].detach()
             done += 1
             if done % 10 == 0 or it == iters_int - 1:
                 cur = 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * (it + 1) / iters_int))
@@ -2578,22 +2762,17 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
                     trackers[idx_p].update(_path_points(p_, dof, level), capacity=cap)
 
         with torch.no_grad():
-            A_m = torch.stack([p_.matrix(dof) for p_ in paths_list], dim=0)
-            t_m = torch.stack([p_.t for p_ in paths_list], dim=0)
-            reg_m = (
-                torch.stack([p_.regularization_loss(dof, lambda_shear=eff_lambda_shear, lambda_scale=eff_lambda_scale) for p_ in paths_list], dim=0)
-                if need_reg
-                else None
-            )
+            A_m, t_m, _, _, _, reg_m = _batched_eval_inputs()
             end_ld = objective_batched_matrices(A_m, t_m, level, full=use_full, sampling=samp, reg_terms=reg_m).detach().to(torch.float32)
             use_best = have_best & (~torch.isfinite(end_ld) | (best_losses < end_ld))
             out_logs = []
             dt_sec = round(time.time() - t_stage, 2)
+            best_map = (best_t, best_omega, best_scale, best_shear)
             for idx_p, p_ in enumerate(paths_list):
                 ub_i = use_best[idx_p]
-                for n, v in best_states[idx_p].items():
+                for n, bt in zip(('t', 'omega', 'scale', 'shear'), best_map):
                     cur_p = getattr(p_, n)
-                    torch.where(ub_i, v, cur_p, out=cur_p)
+                    torch.where(ub_i, bt[idx_p], cur_p, out=cur_p)
                 last_loss[p_.name] = torch.where(ub_i, best_losses[idx_p], end_ld[idx_p])
                 out_logs.append({
                     'stage': f"adam@L{level}", 'level': int(level), 'path': p_.name, 'iterations': int(done), 'blocks': 1,

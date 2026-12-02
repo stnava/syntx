@@ -1,10 +1,21 @@
 # Tracking Summary
-current phase: v6.57.0 (`R65`: Wave-5 Fused Dual-Backend `rigid_trilinear_sample_points_3d` Metal MPS + CUDA NVRTC Kernel for Batched 4-D Rigid/PE/Gain Motion Sampling)
-next WP: downstream cohort deployment & cross-device validation
+current phase: v6.58.0 (`R66`: Wave-7 Fused Dual-Backend `rigid_sample_parzen_joint_hist_3d` Metal MPS + CUDA NVRTC Kernel, Phase-Correlation / Fixed-Subset Caches, & Batched Rodrigues in `robust_affine`)
+next WP: downstream ANTsTorch/ANTsXMM cohort deployment & cross-device validation
 blockers: none
-active work: none (`R65` released as `v6.57.0`, 2026-12-02)
+active work: none (`R66` released as `v6.58.0`, 2026-12-02)
 device: Apple Silicon MPS / NVIDIA CUDA NVRTC / CPU
 last updated: 2026-12-02
+
+---
+
+## R66 (Wave-7 Fused 3-D Rigid/Affine Sampling + Parzen Mattes MI Kernel & Cranial `robust_affine` Caches; v6.58.0, 2026-12-02)
+- **Fused Dual-Backend Metal MSL + CUDA NVRTC Rigid/Affine Parzen Mattes MI Kernel (`src/syntx/core/kernels.py`)**:
+  - Added `rigid_sample_parzen_joint_hist_3d` (`_MSL_R2_3D` and `_CUDA_R2_3D`) + host wrapper `rigid_sample_mattes_mi_3d(..., return_overlap_stats=False)` supporting `per_frame_fi`, optional `point_weights` (`None`/1-D/2-D), `scale_q`, `inv_span2_b`, and fused soft-in/OOB overlap counts (`loss_diff <= 1.79e-07`, `ov_in_diff = 4.17e-07`, `ov_oob_diff = 0.0` vs CPU/MPS `rigid_trilinear_sample_points_3d` + `RegisterParzenMattesMIFunction`).
+- **`motion_batched.py`, `cohort.py`, & `robust_affine.py` Integration (`src/syntx/{cohort,motion_batched,robust_affine}.py`)**:
+  - Wired `rigid_sample_mattes_mi_3d` into `_eval_multi_poses`, no-grad `batched_rigid_register_pass` (`compute_loss`), and `objective_batched_matrices(..., return_overlap_stats=True)`.
+  - Added `_batched_rodrigues_3d` + `_batched_path_matrices_3d` for vectorized `_run_parallel_adam_paths` matrix/best-state updates, `FixedTarget._phase_corr_cache` + `_affine_fw_cache` reuse across cranial template registrations (`8.36 s -> 6.23 s` across 4 head templates with identical candidate winners), and `tests/test_wave7_fused_motion_mi.py` (`tests/test_implementation_standards.py` allow-list lines synchronized).
+- **Verification**:
+  - `python3 -m antsxqc.lint src/syntx` -> `0 finding(s)` (zero `.antsxqc-allow`); `pytest -q tests/test_wave7_fused_motion_mi.py tests/test_implementation_standards.py tests/test_cuda_mps_kernels.py tests/test_motion_batched.py tests/test_robust_affine_general.py` -> **`97 passed, 9 skipped`**.
 
 ---
 

@@ -3191,6 +3191,36 @@ def _batched_rigid_register_pass_core(
             return t_param.new_zeros((0,))
         use_sub = active_idx is not None and int(active_idx.numel()) < B
         sub_idx = active_idx if use_sub else None
+        from .core.losses.mutual_information import _default_parzen_weights
+
+        if (
+            not torch.is_grad_enabled()
+            and metric != "huber"
+            and float(corr_weight) == 0.0
+            and (design_model is None or not design_model.get("live"))
+            and parzen_weights is _default_parzen_weights
+            and moving_tensor.dtype == torch.float32
+            and moving_tensor.ndim == 4
+            and min(int(d) for d in moving_tensor.shape[1:]) >= 2
+            and 6 <= int(num_bins) <= 64
+            and X_stage.device.type in ("mps", "cuda")
+        ):
+            t_in = t_param.index_select(0, active_idx) if use_sub else t_param
+            om_in = omega.index_select(0, active_idx) if use_sub else omega
+            return _eval_multi_poses(
+                t_in.detach().unsqueeze(1),
+                om_in.detach().unsqueeze(1),
+                X_stage,
+                w_y_stage,
+                moving_tensor,
+                shape_stage,
+                level_stage,
+                fixed_vals_stage,
+                corr_weight,
+                w_pts,
+                active_idx=active_idx,
+            ).squeeze(1)
+
         warped = _warped_values(X_stage, moving_tensor, shape_stage, level_stage, active_idx=sub_idx)
         n_cur = int(warped.shape[0])
         if design_model is not None and design_model.get("live"):
@@ -3270,7 +3300,7 @@ def _batched_rigid_register_pass_core(
     ) -> torch.Tensor:
         """Evaluate ``M`` rigid poses ``(t_bm, om_bm)`` of shape ``(n_cur, M, 3)`` against ``moving_tensor`` in a single
         5-D ``grid_sample_nd`` pass without duplicating the 3-D volume or spatial gradient across the ``M`` poses."""
-        from .core.kernels import RegisterParzenMattesMIFunction
+        from .core.kernels import RegisterParzenMattesMIFunction, _select_parzen_block_sz, rigid_sample_mattes_mi_3d
         from .core.losses.mutual_information import _default_parzen_weights, _extract_sparse4_from_fixed_weights
 
         use_sub = active_idx is not None and int(active_idx.numel()) < B
@@ -3347,8 +3377,26 @@ def _batched_rigid_register_pass_core(
                 fi_idx4, fi_w4 = _extract_sparse4_from_fixed_weights(wy_sub)
 
         M_idx, b_idx = idx_affine_for_level(level_stage, X_stage.device, X_stage.dtype)
-        b_chunk_limit = 18_000_000 if (moving_tensor.dtype == torch.float32 and moving_tensor.device.type in ("mps", "cuda")) else 6_000_000
-        b_chunk = max(1, min(n_cur, b_chunk_limit // max(M_tot * S_pts, 1)))
+        use_fused_sample_mi = bool(
+            use_fast_mi
+            and not torch.is_grad_enabled()
+            and float(corr_weight) == 0.0
+            and int(num_bins) <= 64
+            and moving_tensor.dtype == torch.float32
+            and moving_tensor.ndim == 4
+            and min(int(d) for d in moving_tensor.shape[1:]) >= 2
+            and Xc.device.type in ("mps", "cuda")
+        )
+        if use_fused_sample_mi:
+            n_blk_mi = max(1, (S_pts + _select_parzen_block_sz(S_pts) - 1) // _select_parzen_block_sz(S_pts))
+            kk_mi = int(num_bins) * int(num_bins)
+            max_q_by_jb = max(1, 134_217_728 // max(n_blk_mi * kk_mi, 1))
+            b_chunk = max(1, min(n_cur, max(1, min(768, max_q_by_jb) // max(M_tot, 1))))
+            inv_span2_all = (2.0 / (hb_sub.to(torch.float32) - float(lo) + 1e-8)) if hb_sub is not None else None
+        else:
+            b_chunk_limit = 18_000_000 if (moving_tensor.dtype == torch.float32 and moving_tensor.device.type in ("mps", "cuda")) else 6_000_000
+            b_chunk = max(1, min(n_cur, b_chunk_limit // max(M_tot * S_pts, 1)))
+            inv_span2_all = None
         fs_all = _scale(fv_sub, fv_sub.dim() == 2, active_idx=sub_idx) if (metric == "huber" and fv_sub is not None) else None
         dense_fw_sub = getattr(fi_w4, "_dense_fw", None) if use_fast_mi else None
         out_chunks = []
@@ -3364,6 +3412,35 @@ def _batched_rigid_register_pass_core(
             )
             scale_c = None if scale_all_b is None else scale_all_b[b0:b1].view(bc, 1).expand(bc, M_tot)
             mov_raw_c = mov_sub if bc == n_cur else mov_sub[b0:b1]
+            wp_c = wp_sub[b0:b1] if (wp_sub is not None and wp_sub.ndim == 2 and int(wp_sub.shape[0]) == n_cur and bc < n_cur) else wp_sub
+            if use_fused_sample_mi:
+                fi_i_c = fi_idx4[b0:b1] if (bc < n_cur and fi_idx4.ndim == 3) else fi_idx4
+                fi_w_c = fi_w4[b0:b1] if (bc < n_cur and fi_idx4.ndim == 3) else fi_w4
+                inv_c = (
+                    (inv_span2_all[b0:b1] if bc < n_cur else inv_span2_all)
+                    if inv_span2_all is not None
+                    else float(2.0 / (float(hi) - float(lo) + 1e-8))
+                )
+                fused_loss_c = rigid_sample_mattes_mi_3d(
+                    mov_raw_c,
+                    Xc,
+                    a_q.view(bc, M_tot, 3, 3),
+                    c_q.view(bc, M_tot, 3),
+                    fi_i_c,
+                    fi_w_c,
+                    num_bins=int(num_bins),
+                    lo=float(lo),
+                    inv_span2_b=inv_c,
+                    min_val=-1.0,
+                    max_val=1.0,
+                    pad=2.0,
+                    scale_q=scale_c,
+                    point_weights=wp_c,
+                )
+                if fused_loss_c is not None:
+                    out_chunks.append(fused_loss_c)
+                    continue
+
             warped_bm = rigid_trilinear_sample_points_3d(
                 mov_raw_c, Xc, a_q.view(bc, M_tot, 3, 3), c_q.view(bc, M_tot, 3), scale_q=scale_c
             )
@@ -3391,7 +3468,6 @@ def _batched_rigid_register_pass_core(
             else:
                 ws_bm = (warped_bm - lo) / (hi - lo + 1e-8) * 2.0 - 1.0
 
-            wp_c = wp_sub[b0:b1] if (wp_sub is not None and wp_sub.ndim == 2 and int(wp_sub.shape[0]) == n_cur and bc < n_cur) else wp_sub
             if metric == "huber":
                 fs_c = fs_all[b0:b1] if (fs_all.dim() == 2 and bc < n_cur) else fs_all
                 tgt = fs_c.unsqueeze(1).expand_as(ws_bm) if fs_c.dim() == 2 else fs_c.view(1, 1, S_pts).expand_as(ws_bm)

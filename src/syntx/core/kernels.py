@@ -8896,6 +8896,195 @@ kernel void rigid_sample_pts_bwd_3d(
         out_blk[(long(q) * long(n_blk) + long(blk)) * 13L + long(tid)] = s;
     }
 }
+
+kernel void rigid_sample_parzen_joint_hist_3d(
+    device const float* mov [[buffer(0)]],
+    device const float* xc [[buffer(1)]],
+    device const float* a_mat [[buffer(2)]],
+    device const float* c_vec [[buffer(3)]],
+    device const float* scale_q [[buffer(4)]],
+    device const float* inv_span2_b [[buffer(5)]],
+    device const int* fi_idx4 [[buffer(6)]],
+    device const float* fi_w4 [[buffer(7)]],
+    device const float* pt_weights [[buffer(8)]],
+    device float* joint_blocks [[buffer(9)]],
+    device float* ov_blocks [[buffer(10)]],
+    constant int4& dims0 [[buffer(11)]],
+    constant int4& dims1 [[buffer(12)]],
+    constant float4& cfg0 [[buffer(13)]],
+    constant float4& cfg1 [[buffer(14)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 num_tg [[threadgroups_per_grid]],
+    uint tid_u [[thread_index_in_threadgroup]]
+) {
+    threadgroup float shist[4096];
+    threadgroup uchar s_valid[64];
+    threadgroup ushort4 s_mb[64];
+    threadgroup float4 s_mw[64];
+    threadgroup ushort4 s_fi[64];
+    threadgroup float4 s_fw[64];
+    threadgroup float s_ov_in[64];
+    threadgroup float s_ov_oob[64];
+
+    int n_pts = dims0.x, b_mov = dims0.y, m_poses = dims0.z, block_sz = dims0.w;
+    int nx = dims1.x, ny = dims1.y, nz = dims1.z;
+    int k_bins = dims1.w & 0xFFFF;
+    int flags = (dims1.w >> 16) & 0xFF;
+    int n_blocks = (n_pts + block_sz - 1) / block_sz;
+    int blk = int(tgid.x);
+    int tid = int(tid_u);
+    if (blk >= n_blocks || k_bins > 64) return;
+
+    float min_v = cfg0.x, max_v = cfg0.y, scale_bin = cfg0.z, pad = cfg0.w;
+    float lo = cfg1.x;
+    bool per_frame_fi = (flags & 1) != 0;
+    bool has_pw = (flags & 2) != 0;
+    bool pw_bcast = (flags & 4) != 0;
+    bool has_scale = (flags & 8) != 0;
+    bool want_ov = (flags & 16) != 0;
+
+    int q_tot = b_mov * m_poses;
+    int kk = k_bins * k_bins;
+    int s_start = blk * block_sz;
+    int s_end = min(s_start + block_sz, n_pts);
+    long plane = long(ny) * long(nx);
+    long vol_stride = long(nz) * plane;
+    float inv_nxm1 = (nx > 1) ? (2.0f / float(nx - 1)) : 0.0f;
+    float inv_nym1 = (ny > 1) ? (2.0f / float(ny - 1)) : 0.0f;
+    float inv_nzm1 = (nz > 1) ? (2.0f / float(nz - 1)) : 0.0f;
+
+    for (int q = int(tgid.y); q < q_tot; q += int(num_tg.y)) {
+        for (int idx = tid; idx < kk; idx += 64) {
+            shist[idx] = 0.0f;
+        }
+        float b_ov_in = 0.0f;
+        float b_ov_oob = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int b = q / m_poses;
+        device const float* vol = mov + long(b) * vol_stride;
+        device const float* am = a_mat + long(q) * 9L;
+        device const float* cv = c_vec + long(q) * 3L;
+        float a0 = am[0], a1 = am[1], a2 = am[2], c0 = cv[0];
+        float a3 = am[3], a4 = am[4], a5 = am[5], c1 = cv[1];
+        float a6 = am[6], a7 = am[7], a8 = am[8], c2 = cv[2];
+        float sc = has_scale ? scale_q[q] : 1.0f;
+        float inv_span2 = inv_span2_b[b];
+        long fi_base = per_frame_fi ? (long(b) * long(n_pts) * 4L) : 0L;
+        long pw_base = (has_pw && !pw_bcast) ? (long(b) * long(n_pts)) : 0L;
+
+        for (int tile_s = s_start; tile_s < s_end; tile_s += 64) {
+            int tile_len = min(64, s_end - tile_s);
+            if (tid < tile_len) {
+                int s = tile_s + tid;
+                long x_off = long(s) * 3L;
+                float x0 = xc[x_off + 0], x1 = xc[x_off + 1], x2 = xc[x_off + 2];
+                float ix = a0 * x0 + a1 * x1 + a2 * x2 + c0;
+                float iy = a3 * x0 + a4 * x1 + a5 * x2 + c1;
+                float iz = a6 * x0 + a7 * x1 + a8 * x2 + c2;
+                float val = r2_trilin_zeros_msl(vol, nx, ny, nz, plane, ix, iy, iz);
+                if (has_scale) {
+                    val *= sc;
+                }
+                if (want_ov) {
+                    float yx = ix * inv_nxm1 - 1.0f;
+                    float yy = iy * inv_nym1 - 1.0f;
+                    float yz = iz * inv_nzm1 - 1.0f;
+                    float may = fmax(fabs(yx), fmax(fabs(yy), fabs(yz)));
+                    s_ov_in[tid] = 1.0f / (1.0f + exp(-20.0f * (1.02f - may)));
+                    s_ov_oob[tid] = fmax(may - 1.0f, 0.0f);
+                }
+                float raw_x = (val - lo) * inv_span2 - 1.0f;
+                float pw = has_pw ? pt_weights[pw_base + s] : 1.0f;
+                if (!isfinite(raw_x) || pw == 0.0f) {
+                    s_valid[tid] = 0;
+                } else {
+                    s_valid[tid] = 1;
+                    float v_clean = clamp(raw_x, min_v, max_v);
+                    float u = pad + (v_clean - min_v) * scale_bin;
+                    int k0 = int(floor(u));
+                    float d = u - float(k0);
+                    float omd = 1.0f - d;
+
+                    s_mb[tid] = ushort4(
+                        ushort(clamp(k0 - 1, 0, k_bins - 1)),
+                        ushort(clamp(k0,     0, k_bins - 1)),
+                        ushort(clamp(k0 + 1, 0, k_bins - 1)),
+                        ushort(clamp(k0 + 2, 0, k_bins - 1))
+                    );
+                    s_mw[tid] = float4(
+                        (1.0f / 6.0f) * omd * omd * omd,
+                        (2.0f / 3.0f) - d * d + 0.5f * d * d * d,
+                        (1.0f / 6.0f) + 0.5f * d + 0.5f * d * d - 0.5f * d * d * d,
+                        (1.0f / 6.0f) * d * d * d
+                    );
+                    device const int* f_i = fi_idx4 + fi_base + long(s) * 4L;
+                    device const float* f_w = fi_w4 + fi_base + long(s) * 4L;
+                    s_fi[tid] = ushort4(ushort(f_i[0]), ushort(f_i[1]), ushort(f_i[2]), ushort(f_i[3]));
+                    s_fw[tid] = float4(f_w[0] * pw, f_w[1] * pw, f_w[2] * pw, f_w[3] * pw);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (tid < k_bins) {
+                ushort row_u = ushort(tid);
+                threadgroup float* row_p = shist + tid * k_bins;
+                for (int t = 0; t < tile_len; ++t) {
+                    if (s_valid[t] == 0) continue;
+                    ushort4 mb_t = s_mb[t];
+                    if (mb_t.x != row_u && mb_t.y != row_u && mb_t.z != row_u && mb_t.w != row_u) continue;
+                    float4 mw_t = s_mw[t];
+                    ushort4 fi_t = s_fi[t];
+                    float4 fw_t = s_fw[t];
+                    if (mb_t.x == row_u) {
+                        row_p[fi_t.x] += mw_t.x * fw_t.x;
+                        row_p[fi_t.y] += mw_t.x * fw_t.y;
+                        row_p[fi_t.z] += mw_t.x * fw_t.z;
+                        row_p[fi_t.w] += mw_t.x * fw_t.w;
+                    }
+                    if (mb_t.y == row_u) {
+                        row_p[fi_t.x] += mw_t.y * fw_t.x;
+                        row_p[fi_t.y] += mw_t.y * fw_t.y;
+                        row_p[fi_t.z] += mw_t.y * fw_t.z;
+                        row_p[fi_t.w] += mw_t.y * fw_t.w;
+                    }
+                    if (mb_t.z == row_u) {
+                        row_p[fi_t.x] += mw_t.z * fw_t.x;
+                        row_p[fi_t.y] += mw_t.z * fw_t.y;
+                        row_p[fi_t.z] += mw_t.z * fw_t.z;
+                        row_p[fi_t.w] += mw_t.z * fw_t.w;
+                    }
+                    if (mb_t.w == row_u) {
+                        row_p[fi_t.x] += mw_t.w * fw_t.x;
+                        row_p[fi_t.y] += mw_t.w * fw_t.y;
+                        row_p[fi_t.z] += mw_t.w * fw_t.z;
+                        row_p[fi_t.w] += mw_t.w * fw_t.w;
+                    }
+                }
+            }
+            if (want_ov) {
+                if (tid == 0) {
+                    for (int t = 0; t < tile_len; ++t) b_ov_in += s_ov_in[t];
+                }
+                if (tid == 1) {
+                    for (int t = 0; t < tile_len; ++t) b_ov_oob += s_ov_oob[t];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        device float* h_out = joint_blocks + (long(q) * long(n_blocks) + long(blk)) * long(kk);
+        for (int idx = tid; idx < kk; idx += 64) {
+            h_out[idx] = shist[idx];
+        }
+        if (want_ov) {
+            long ov_base = (long(q) * long(n_blocks) + long(blk)) * 2L;
+            if (tid == 0) ov_blocks[ov_base + 0L] = b_ov_in;
+            if (tid == 1) ov_blocks[ov_base + 1L] = b_ov_oob;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
 """
 
 _CUDA_R2_3D = r"""
@@ -9753,6 +9942,188 @@ extern "C" __global__ void rigid_sample_pts_bwd_3d(
 #endif
     }
 }
+
+extern "C" __global__ void rigid_sample_parzen_joint_hist_3d(
+    const float* __restrict__ mov,
+    const float* __restrict__ xc,
+    const float* __restrict__ a_mat,
+    const float* __restrict__ c_vec,
+    const float* __restrict__ scale_q,
+    const float* __restrict__ inv_span2_b,
+    const int* __restrict__ fi_idx4,
+    const float* __restrict__ fi_w4,
+    const float* __restrict__ pt_weights,
+    float* __restrict__ joint_blocks,
+    float* __restrict__ ov_blocks,
+    int n_pts,
+    int b_mov,
+    int m_poses,
+    int block_sz,
+    int nx,
+    int ny,
+    int nz,
+    int k_bins_and_flags,
+    double min_v_d,
+    double max_v_d,
+    double scale_bin_d,
+    double pad_d,
+    double lo_d
+) {
+    __shared__ float shist[4096];
+    __shared__ int s_valid[64];
+    __shared__ int s_mb[64][4];
+    __shared__ float s_mw[64][4];
+    __shared__ int s_fi[64][4];
+    __shared__ float s_fw[64][4];
+    __shared__ float s_ov_in[64];
+    __shared__ float s_ov_oob[64];
+
+    int k_bins = k_bins_and_flags & 0xFFFF;
+    int flags = (k_bins_and_flags >> 16) & 0xFF;
+    int n_blocks = (n_pts + block_sz - 1) / block_sz;
+    int blk = blockIdx.x;
+    if (blk >= n_blocks || k_bins > 64) return;
+
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+    if (bdim > 64) bdim = 64;
+
+    float min_v = (float)min_v_d;
+    float max_v = (float)max_v_d;
+    float scale_bin = (float)scale_bin_d;
+    float pad = (float)pad_d;
+    float lo = (float)lo_d;
+    bool per_frame_fi = (flags & 1) != 0;
+    bool has_pw = (flags & 2) != 0;
+    bool pw_bcast = (flags & 4) != 0;
+    bool has_scale = (flags & 8) != 0;
+    bool want_ov = (flags & 16) != 0;
+
+    int q_tot = b_mov * m_poses;
+    int kk = k_bins * k_bins;
+    int s_start = blk * block_sz;
+    int s_end = s_start + block_sz < n_pts ? s_start + block_sz : n_pts;
+    long long plane = (long long)ny * (long long)nx;
+    long long vol_stride = (long long)nz * plane;
+    float inv_nxm1 = (nx > 1) ? (2.0f / (float)(nx - 1)) : 0.0f;
+    float inv_nym1 = (ny > 1) ? (2.0f / (float)(ny - 1)) : 0.0f;
+    float inv_nzm1 = (nz > 1) ? (2.0f / (float)(nz - 1)) : 0.0f;
+
+    for (int q = blockIdx.y; q < q_tot; q += gridDim.y) {
+        for (int idx = tid; idx < kk; idx += bdim) {
+            shist[idx] = 0.0f;
+        }
+        float b_ov_in = 0.0f;
+        float b_ov_oob = 0.0f;
+        __syncthreads();
+
+        int b = q / m_poses;
+        const float* vol = mov + (long long)b * vol_stride;
+        const float* am = a_mat + (long long)q * 9LL;
+        const float* cv = c_vec + (long long)q * 3LL;
+        float a0 = am[0], a1 = am[1], a2 = am[2], c0 = cv[0];
+        float a3 = am[3], a4 = am[4], a5 = am[5], c1 = cv[1];
+        float a6 = am[6], a7 = am[7], a8 = am[8], c2 = cv[2];
+        float sc = has_scale ? scale_q[q] : 1.0f;
+        float inv_span2 = inv_span2_b[b];
+        long long fi_base = per_frame_fi ? ((long long)b * (long long)n_pts * 4LL) : 0LL;
+        long long pw_base = (has_pw && !pw_bcast) ? ((long long)b * (long long)n_pts) : 0LL;
+
+        for (int tile_s = s_start; tile_s < s_end; tile_s += bdim) {
+            int tile_len = s_end - tile_s;
+            if (tile_len > bdim) tile_len = bdim;
+
+            if (tid < tile_len) {
+                int s = tile_s + tid;
+                long long x_off = (long long)s * 3LL;
+                float x0 = xc[x_off + 0], x1 = xc[x_off + 1], x2 = xc[x_off + 2];
+                float ix = a0 * x0 + a1 * x1 + a2 * x2 + c0;
+                float iy = a3 * x0 + a4 * x1 + a5 * x2 + c1;
+                float iz = a6 * x0 + a7 * x1 + a8 * x2 + c2;
+                float val = r2_trilin_zeros_cu(vol, nx, ny, nz, plane, ix, iy, iz);
+                if (has_scale) {
+                    val *= sc;
+                }
+                if (want_ov) {
+                    float yx = ix * inv_nxm1 - 1.0f;
+                    float yy = iy * inv_nym1 - 1.0f;
+                    float yz = iz * inv_nzm1 - 1.0f;
+                    float may = fmaxf(fabsf(yx), fmaxf(fabsf(yy), fabsf(yz)));
+                    s_ov_in[tid] = 1.0f / (1.0f + expf(-20.0f * (1.02f - may)));
+                    s_ov_oob[tid] = fmaxf(may - 1.0f, 0.0f);
+                }
+                float raw_x = (val - lo) * inv_span2 - 1.0f;
+                float pw = has_pw ? pt_weights[pw_base + s] : 1.0f;
+                if (!r2_isfinite_f32(raw_x) || pw == 0.0f) {
+                    s_valid[tid] = 0;
+                } else {
+                    s_valid[tid] = 1;
+                    float v_clean = fminf(fmaxf(raw_x, min_v), max_v);
+                    float u = pad + (v_clean - min_v) * scale_bin;
+                    int k0 = (int)floorf(u);
+                    float d = u - (float)k0;
+                    float omd = 1.0f - d;
+
+                    s_mb[tid][0] = r2_clamp_i(k0 - 1, 0, k_bins - 1);
+                    s_mb[tid][1] = r2_clamp_i(k0,     0, k_bins - 1);
+                    s_mb[tid][2] = r2_clamp_i(k0 + 1, 0, k_bins - 1);
+                    s_mb[tid][3] = r2_clamp_i(k0 + 2, 0, k_bins - 1);
+
+                    s_mw[tid][0] = (1.0f / 6.0f) * omd * omd * omd;
+                    s_mw[tid][1] = (2.0f / 3.0f) - d * d + 0.5f * d * d * d;
+                    s_mw[tid][2] = (1.0f / 6.0f) + 0.5f * d + 0.5f * d * d - 0.5f * d * d * d;
+                    s_mw[tid][3] = (1.0f / 6.0f) * d * d * d;
+
+                    const int* f_i = fi_idx4 + fi_base + (long long)s * 4LL;
+                    const float* f_w = fi_w4 + fi_base + (long long)s * 4LL;
+                    s_fi[tid][0] = f_i[0]; s_fi[tid][1] = f_i[1];
+                    s_fi[tid][2] = f_i[2]; s_fi[tid][3] = f_i[3];
+                    s_fw[tid][0] = f_w[0] * pw; s_fw[tid][1] = f_w[1] * pw;
+                    s_fw[tid][2] = f_w[2] * pw; s_fw[tid][3] = f_w[3] * pw;
+                }
+            }
+            __syncthreads();
+
+            for (int row = tid; row < k_bins; row += bdim) {
+                float* row_p = shist + row * k_bins;
+                for (int t = 0; t < tile_len; ++t) {
+                    if (!s_valid[t]) continue;
+                    int fi0 = s_fi[t][0], fi1 = s_fi[t][1], fi2 = s_fi[t][2], fi3 = s_fi[t][3];
+                    float fw0 = s_fw[t][0], fw1 = s_fw[t][1], fw2 = s_fw[t][2], fw3 = s_fw[t][3];
+                    for (int r = 0; r < 4; ++r) {
+                        if (s_mb[t][r] == row) {
+                            float wr = s_mw[t][r];
+                            row_p[fi0] += wr * fw0;
+                            row_p[fi1] += wr * fw1;
+                            row_p[fi2] += wr * fw2;
+                            row_p[fi3] += wr * fw3;
+                        }
+                    }
+                }
+            }
+            if (want_ov) {
+                if (tid == 0) {
+                    for (int t = 0; t < tile_len; ++t) b_ov_in += s_ov_in[t];
+                }
+                if (tid == 1) {
+                    for (int t = 0; t < tile_len; ++t) b_ov_oob += s_ov_oob[t];
+                }
+            }
+            __syncthreads();
+        }
+
+        float* h_out = joint_blocks + ((long long)q * (long long)n_blocks + (long long)blk) * (long long)kk;
+        for (int idx = tid; idx < kk; idx += bdim) {
+            h_out[idx] = shist[idx];
+        }
+        if (want_ov) {
+            long long ov_base = ((long long)q * (long long)n_blocks + (long long)blk) * 2LL;
+            if (tid == 0) ov_blocks[ov_base + 0LL] = b_ov_in;
+            if (tid == 1) ov_blocks[ov_base + 1LL] = b_ov_oob;
+        }
+        __syncthreads();
+    }
+}
 """
 
 
@@ -10487,5 +10858,244 @@ def rigid_trilinear_sample_points_3d(
 
     out = RigidTrilinearSamplePoints3D.apply(mov_4d, xc, a_in, c_in, s_in)
     return out.squeeze(1) if squeeze_m else out
+
+
+def rigid_sample_mattes_mi_3d(
+    mov: torch.Tensor,
+    xc: torch.Tensor,
+    a_mat: torch.Tensor,
+    c_vec: torch.Tensor,
+    fi_idx4: torch.Tensor,
+    fi_w4: torch.Tensor,
+    *,
+    num_bins: int,
+    lo: float,
+    inv_span2_b: Union[float, torch.Tensor],
+    min_val: float = -1.0,
+    max_val: float = 1.0,
+    pad: float = 2.0,
+    scale_q: Optional[torch.Tensor] = None,
+    point_weights: Optional[torch.Tensor] = None,
+    return_overlap_stats: bool = False,
+) -> Optional[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]]:
+    """Single-launch no-grad fused 3-D rigid/affine point sampling + linear rescale + deterministic Parzen MI."""
+    k_bins = int(num_bins)
+    if k_bins < 6 or k_bins > 64:
+        return None
+
+    if mov.ndim == 5:
+        if int(mov.shape[1]) != 1:
+            return None
+        mov_4d = mov.squeeze(1)
+    elif mov.ndim == 4:
+        mov_4d = mov
+    else:
+        return None
+
+    if (
+        xc.ndim != 2
+        or int(xc.shape[1]) != 3
+        or mov_4d.dtype != torch.float32
+        or xc.dtype != torch.float32
+        or a_mat.dtype != torch.float32
+        or c_vec.dtype != torch.float32
+        or min(int(d) for d in mov_4d.shape[1:]) < 2
+        or (
+            torch.is_grad_enabled()
+            and (
+                mov_4d.requires_grad
+                or xc.requires_grad
+                or a_mat.requires_grad
+                or c_vec.requires_grad
+                or (scale_q is not None and scale_q.requires_grad)
+            )
+        )
+    ):
+        return None
+
+    b_mov, nz, ny, nx = (int(d) for d in mov_4d.shape)
+    n_pts = int(xc.shape[0])
+    if a_mat.ndim == 3:
+        if a_mat.shape != (b_mov, 3, 3) or c_vec.shape != (b_mov, 3):
+            return None
+        if scale_q is not None and (scale_q.shape != (b_mov,) or scale_q.dtype != torch.float32):
+            return None
+        squeeze_m = True
+        m_poses = 1
+        a_in = a_mat.unsqueeze(1)
+        c_in = c_vec.unsqueeze(1)
+        s_in = None if scale_q is None else scale_q.unsqueeze(1)
+    elif a_mat.ndim == 4:
+        m_poses = int(a_mat.shape[1])
+        if a_mat.shape != (b_mov, m_poses, 3, 3) or c_vec.shape != (b_mov, m_poses, 3):
+            return None
+        if scale_q is not None and (scale_q.shape != (b_mov, m_poses) or scale_q.dtype != torch.float32):
+            return None
+        squeeze_m = False
+        a_in = a_mat
+        c_in = c_vec
+        s_in = scale_q
+    else:
+        return None
+
+    dev = mov_4d.device
+    if not (
+        xc.device == dev
+        and a_in.device == dev
+        and c_in.device == dev
+        and fi_idx4.device == dev
+        and fi_w4.device == dev
+        and (s_in is None or s_in.device == dev)
+    ):
+        return None
+
+    use_mps = has_mps_shader_backend(dev)
+    use_cuda = (not use_mps) and has_cuda_nvrtc_backend(dev)
+    if not (use_mps or use_cuda):
+        return None
+
+    cuda_fn = None
+    if use_cuda:
+        cuda_fn = _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "rigid_sample_parzen_joint_hist_3d", dev)
+        if cuda_fn is None:
+            return None
+
+    q_tot = b_mov * m_poses
+    if n_pts == 0 or q_tot == 0:
+        z_loss = torch.zeros((b_mov,) if squeeze_m else (b_mov, m_poses), device=dev, dtype=torch.float32)
+        if return_overlap_stats:
+            return z_loss, torch.zeros_like(z_loss), torch.zeros_like(z_loss)
+        return z_loss
+
+    fi_i = fi_idx4.detach()
+    fi_w = fi_w4.detach().to(torch.float32)
+    if fi_i.ndim == 3 and int(fi_i.shape[0]) == 1 and b_mov > 1:
+        fi_i = fi_i.squeeze(0)
+        fi_w = fi_w.squeeze(0)
+    if fi_i.ndim == 2:
+        if fi_i.shape != (n_pts, 4) or fi_w.shape != (n_pts, 4):
+            return None
+        per_frame_fi = False
+    elif fi_i.ndim == 3:
+        fi_b = int(fi_i.shape[0])
+        if fi_i.shape[1:] != (n_pts, 4) or fi_w.shape != fi_i.shape:
+            return None
+        if fi_b < b_mov and b_mov % fi_b == 0:
+            fi_rep = b_mov // fi_b
+            fi_i = fi_i.repeat_interleave(fi_rep, dim=0)
+            fi_w = fi_w.repeat_interleave(fi_rep, dim=0)
+        elif fi_b != b_mov:
+            return None
+        per_frame_fi = True
+    else:
+        return None
+
+    has_pw = point_weights is not None
+    pw_bcast = False
+    if has_pw:
+        pw_d = point_weights.detach().to(device=dev, dtype=torch.float32)
+        if pw_d.ndim == 1 or (pw_d.ndim == 2 and int(pw_d.shape[0]) == 1):
+            pw_bcast = True
+            pw_t = pw_d.reshape(n_pts)
+        elif pw_d.ndim == 2 and int(pw_d.shape[1]) == n_pts:
+            pw_b = int(pw_d.shape[0])
+            if pw_b < b_mov and b_mov % pw_b == 0:
+                pw_t = pw_d.repeat_interleave(b_mov // pw_b, dim=0)
+            elif pw_b == b_mov:
+                pw_t = pw_d
+            else:
+                return None
+        else:
+            return None
+        pw_gpu = pw_t if pw_t.is_contiguous() else pw_t.contiguous()
+    else:
+        pw_gpu = _cached_zero_vec3(dev)
+
+    if isinstance(inv_span2_b, torch.Tensor):
+        inv_t = inv_span2_b.detach().to(device=dev, dtype=torch.float32).reshape(-1)
+        if int(inv_t.numel()) == 1:
+            inv_t = inv_t.expand(b_mov)
+        elif int(inv_t.numel()) != b_mov:
+            return None
+        inv_c = inv_t if inv_t.is_contiguous() else inv_t.contiguous()
+    else:
+        inv_c = torch.full((b_mov,), float(inv_span2_b), device=dev, dtype=torch.float32)
+
+    mov_c = mov_4d.detach()
+    if not mov_c.is_contiguous():
+        mov_c = mov_c.contiguous()
+    xc_c = xc.detach()
+    if not xc_c.is_contiguous():
+        xc_c = xc_c.contiguous()
+    am_c = a_in.detach()
+    if not am_c.is_contiguous():
+        am_c = am_c.contiguous()
+    cv_c = c_in.detach()
+    if not cv_c.is_contiguous():
+        cv_c = cv_c.contiguous()
+    has_scale = s_in is not None
+    if has_scale:
+        sc_c = s_in.detach()
+        if not sc_c.is_contiguous():
+            sc_c = sc_c.contiguous()
+    else:
+        sc_c = _cached_zero_vec3(dev)
+
+    fi_i_c = (fi_i if fi_i.dtype == torch.int32 else fi_i.to(torch.int32)).contiguous()
+    fi_w_c = fi_w if fi_w.is_contiguous() else fi_w.contiguous()
+
+    block_sz = _select_parzen_block_sz(n_pts)
+    n_blocks = max(1, (n_pts + block_sz - 1) // block_sz)
+    want_ov = bool(return_overlap_stats)
+    flags = (
+        (1 if per_frame_fi else 0)
+        | ((1 if has_pw else 0) << 1)
+        | ((1 if pw_bcast else 0) << 2)
+        | ((1 if has_scale else 0) << 3)
+        | ((1 if want_ov else 0) << 4)
+    )
+    joint_blocks = torch.empty((q_tot, n_blocks, k_bins, k_bins), device=dev, dtype=torch.float32)
+    ov_blocks = torch.empty((q_tot, n_blocks, 2), device=dev, dtype=torch.float32) if want_ov else _cached_zero_vec3(dev)
+    scale_bin = (float(k_bins - 1) - 2.0 * float(pad)) / (float(max_val) - float(min_val))
+
+    if use_mps:
+        dims0 = _cached_int4(dev, n_pts, b_mov, m_poses, block_sz)
+        dims1 = _cached_int4(dev, nx, ny, nz, k_bins | (flags << 16))
+        cfg0 = _cached_float4(dev, float(min_val), float(max_val), float(scale_bin), float(pad))
+        cfg1 = _cached_float4(dev, float(lo), 0.0, 0.0, 0.0)
+        lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
+        lib.rigid_sample_parzen_joint_hist_3d(
+            mov_c, xc_c, am_c, cv_c, sc_c, inv_c, fi_i_c, fi_w_c, pw_gpu,
+            joint_blocks, ov_blocks, dims0, dims1, cfg0, cfg1,
+            threads=(n_blocks * 64, min(q_tot, 65535), 1), group_size=(64, 1, 1),
+        )
+    else:
+        cuda_fn(
+            grid=(int(n_blocks), min(int(q_tot), 65535), 1),
+            block=(64, 1, 1),
+            args=[
+                mov_c, xc_c, am_c, cv_c, sc_c, inv_c, fi_i_c, fi_w_c, pw_gpu,
+                joint_blocks, ov_blocks,
+                int(n_pts), int(b_mov), int(m_poses), int(block_sz),
+                int(nx), int(ny), int(nz), int(k_bins | (flags << 16)),
+                float(min_val), float(max_val), float(scale_bin), float(pad), float(lo),
+            ],
+        )
+
+    joint = joint_blocks.sum(dim=1)
+    del joint_blocks
+    total_sum = joint.sum(dim=(1, 2), keepdim=True) + 1e-12
+    pxy = joint / total_sum
+    px = pxy.sum(dim=2, keepdim=True)
+    py = pxy.sum(dim=1, keepdim=True)
+    ratio = pxy / (px * py + 1e-12)
+    losses = -torch.sum(pxy * torch.log(torch.clamp(ratio, min=1e-12)), dim=(1, 2))
+    out_shape = (b_mov,) if squeeze_m else (b_mov, m_poses)
+    losses = losses.view(out_shape)
+    if want_ov:
+        ov_sum = ov_blocks.sum(dim=1) / float(n_pts)
+        del ov_blocks
+        return losses, ov_sum[:, 0].view(out_shape), ov_sum[:, 1].view(out_shape)
+    return losses
 
 

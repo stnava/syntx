@@ -40,6 +40,7 @@ from .robust_affine import (
     ANISOTROPY_RESAMPLE_RATIO,
     RobustAffineSolverError,
     _analyze_volume_support_3d,
+    _batched_rodrigues_3d,
     _build_schedule_from_levels,
     _cluster_candidates_se3,
     _default_affine_schedule,
@@ -147,6 +148,8 @@ class FixedTarget:
         self._deformable_cache: Dict[Tuple[Tuple[int, ...], int, bool], Tuple[List[Any], List[Any]]] = {}
         self._affine_level_cache: Dict[Tuple[int, bool, float, int, int, float], Tuple[Any, Any]] = {}
         self._affine_subset_cache: Dict[Tuple[int, int, int], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+        self._phase_corr_cache: Dict[Tuple[int, float], Tuple[Any, torch.Tensor]] = {}
+        self._affine_fw_cache: Dict[Tuple[Any, ...], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
     @classmethod
     def from_image(
@@ -324,29 +327,6 @@ class FixedTarget:
         if _same_device(device, self.device):
             self._affine_level_cache[key] = (lf, geom)
         return lf, geom
-
-
-def _batched_rodrigues_3d(omega: torch.Tensor) -> torch.Tensor:
-    """Differentiable batched Rodrigues ``so(3) -> SO(3)`` for ``omega`` ``(M, 3) -> (M, 3, 3)``."""
-    theta_sq = (omega * omega).sum(dim=-1)
-    small = theta_sq < 1e-8
-    theta_sq_safe = torch.where(small, torch.ones_like(theta_sq), theta_sq)
-    theta_safe = torch.sqrt(theta_sq_safe)
-    c1 = torch.where(small, 1.0 - theta_sq * (1.0 / 6.0), torch.sin(theta_safe) / theta_safe)
-    c2 = torch.where(small, 0.5 - theta_sq * (1.0 / 24.0), (1.0 - torch.cos(theta_safe)) / theta_sq_safe)
-
-    z = torch.zeros_like(theta_sq)
-    w0, w1, w2 = omega[:, 0], omega[:, 1], omega[:, 2]
-    K = torch.stack(
-        [
-            torch.stack([z, -w2, w1], dim=-1),
-            torch.stack([w2, z, -w0], dim=-1),
-            torch.stack([-w1, w0, z], dim=-1),
-        ],
-        dim=-2,
-    )
-    eye = torch.eye(3, device=omega.device, dtype=omega.dtype).unsqueeze(0)
-    return eye + c1[:, None, None] * K + c2[:, None, None] * torch.bmm(K, K)
 
 
 def _moving_level_norm_affine_3d(
