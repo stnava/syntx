@@ -1,10 +1,23 @@
 # Tracking Summary
-current phase: v6.58.0 (`R66`: Wave-7 Fused Dual-Backend `rigid_sample_parzen_joint_hist_3d` Metal MPS + CUDA NVRTC Kernel, Phase-Correlation / Fixed-Subset Caches, & Batched Rodrigues in `robust_affine`)
-next WP: downstream ANTsTorch/ANTsXMM cohort deployment & cross-device validation
+current phase: v6.59.0 (`R67`: Wave-8 Analytical Trilinear Rigid MI Autograd `RigidSampleMattesMIFunction` with `exact_trilinear_grad=True`, Vectorized `acquisition_axes` & `curves/batched`, Batched `cap_series_zyx`, and 2,048-Entry LRU Cache Upgrades)
+next WP: downstream ANTsTorch/ANTsXMM Wave-8 deployment & cohort scaling
 blockers: none
-active work: none (`R66` released as `v6.58.0`, 2026-12-02)
+active work: none (`R67` released as `v6.59.0`, 2026-12-02)
 device: Apple Silicon MPS / NVIDIA CUDA NVRTC / CPU
 last updated: 2026-12-02
+
+---
+
+## R67 (Wave-8 Fused MI Analytical Backward, Vectorized `acquisition_axes` & `curves/batched`, Batched `cap_series_zyx`; v6.59.0, 2026-12-02)
+- **Analytical Rigid/Affine Parzen MI Backward & LRU Cache Upgrades (`src/syntx/core/kernels.py`, `src/syntx/{motion_batched,robust_affine}.py`)**:
+  - Added dual-backend Metal (`_MSL_R2_3D`) + CUDA (`_CUDA_R2_3D`) `rigid_sample_mattes_mi_bwd_3d` and `RigidSampleMattesMIFunction`, plus exact 8-corner zero-padded trilinear derivative helpers `r2_trilin_exact_val_grad_msl` / `r2_trilin_exact_val_grad_cu` gated by `flags & 32` (`exact_trilinear_grad=True` in `robust_affine.py`, while `motion_batched.py` preserves `r2_trilin_point_grad_msl` parity). Verified `rel_a = 1.12e-05`, `rel_c = 5.63e-05` vs `F.grid_sample` + `RegisterParzenMattesMIFunction` and `0.02298 mm` (`23 um`) transform parity on `SOCOM-Subject-A` PET<-T1 (`PET_TSPO::run_pet` `20.84 -> 18.43 s`).
+  - Upgraded `_CONST_INT4_CACHE` & `_CONST_FLOAT4_CACHE` to 2,048-entry `OrderedDict` LRU caches and tuned `_select_parzen_block_sz(n_samp, q_tot)`.
+- **Acquisition Axes, Batched Pyramid Cap & Curve Kernels (`src/syntx/{acquisition_axes,pyramid,motion}.py`, `src/syntx/curves/batched.py`)**:
+  - Vectorized `_temporal_mean_fast`, `_plane_means_3axes`, `_interleave_scores_from_means`, and `_remove_levels_on_means` in `acquisition_axes.py`.
+  - Factored `_plan_cap_ants_image` / `_cap_origin`, added batched `cap_series_zyx` in `pyramid.py`, and wired `_cap_img_cache` / `_capped_series_cache` in `motion.py` (`DTI::motion_correct` `34.40 -> 26.59 s`, `DTI::dewarp` `46.87 -> 40.56 s`).
+  - Vectorized `_gaussian_toeplitz_kernels` using 1-D non-negative lag evaluation + `w_pad[:, idx_diff]` indexing and replaced `np.linalg.norm` wrappers with `np.square(...).sum(...)` + centered Gram `p_c @ q_c.T` in `_open_curve_energy_batch` and `_build_node_costs`.
+- **Verification**:
+  - `python3 -m antsxqc.lint src/syntx` -> `0 finding(s)` (zero `.antsxqc-allow`); `pytest -q tests/test_wave8_motion_and_rigid.py tests/test_wave7_fused_motion_mi.py tests/test_curves* tests/test_implementation_standards.py` -> **`98 passed, 5 skipped, 16 warnings`**.
 
 ---
 

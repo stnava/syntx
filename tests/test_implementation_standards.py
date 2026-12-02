@@ -31,13 +31,13 @@ ALLOWED_REGISTRATION_EXCEPTIONS: dict[str, str] = {
     "benchmark/high_level.py:373": (
         "2D r16/r64 benchmark baseline comparison against external ANTs C++ SyN"
     ),
-    "motion.py:1530": (
+    "motion.py:1548": (
         "Legacy mode='ants' C++ motion correction baseline comparator inside syntx.motion"
     ),
-    "robust_affine.py:3726": (
+    "robust_affine.py:3758": (
         "mode='ants_fast' explicit C++ affine backend inside syntx (the registration engine itself)"
     ),
-    "robust_affine.py:3735": (
+    "robust_affine.py:3767": (
         "mode='ants_fast' explicit C++ affine backend inside syntx (the registration engine itself)"
     ),
     "template.py:663": (

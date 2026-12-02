@@ -103,29 +103,136 @@ def _remove_levels(a4: np.ndarray, levels: Optional[np.ndarray]) -> np.ndarray:
     return out + a4.mean(-1, keepdims=True)
 
 
+def _temporal_mean_fast(image_or_arr: Any) -> tuple[np.ndarray, np.ndarray]:
+    """Return ``(raw_view_or_arr, mean3_f32)`` avoiding full 4-D copies when ``image`` is F-contiguous."""
+    if hasattr(image_or_arr, "view") and callable(image_or_arr.view):
+        raw = image_or_arr.view()
+    elif hasattr(image_or_arr, "numpy"):
+        raw = np.asarray(image_or_arr.numpy(), dtype=np.float32)
+    else:
+        raw = np.asarray(image_or_arr)
+    if raw.ndim != 4:
+        raise ValueError(f"expected a 4-D series, got {raw.ndim}-D")
+    if raw.flags["F_CONTIGUOUS"]:
+        vt = raw.T  # (T, Z, Y, X), C-contiguous
+        n_t = int(vt.shape[0])
+        acc = np.zeros(vt.shape[1:], dtype=np.float64)
+        for s in range(0, n_t, 64):
+            acc += vt[s : min(n_t, s + 64)].sum(axis=0, dtype=np.float64)
+        mean3 = (acc / float(max(n_t, 1))).T.astype(np.float32)
+        return raw, mean3
+    a4 = np.asarray(raw, dtype=np.float32)
+    return a4, a4.mean(-1).astype(np.float32)
+
+
+def _plane_means_3axes(
+    raw4: np.ndarray,
+    mask: np.ndarray,
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Compute masked slice means along axes (0, 1, 2) in one streaming C-order pass.
+
+    Returns ``(means_by_ax, valid_by_ax)`` where ``means_by_ax[ax]`` has shape ``(N_ax, T)``
+    in ``float64`` and ``valid_by_ax[ax]`` is a boolean mask of slices with ``>= 20`` voxels.
+    """
+    nx, ny, nz, n_t = (int(d) for d in raw4.shape)
+    m_bool = np.asarray(mask, dtype=bool)
+    counts_x = m_bool.sum(axis=(1, 2))
+    counts_y = m_bool.sum(axis=(0, 2))
+    counts_z = m_bool.sum(axis=(0, 1))
+
+    sums_x = np.zeros((nx, n_t), dtype=np.float64)
+    sums_y = np.zeros((ny, n_t), dtype=np.float64)
+    sums_z = np.zeros((nz, n_t), dtype=np.float64)
+
+    if raw4.flags["F_CONTIGUOUS"]:
+        vt = raw4.T  # (T, Z, Y, X) C-contiguous
+        m_zyx = np.ascontiguousarray(m_bool.T)[None, ...]
+        zero32 = np.float32(0.0)
+        for s in range(0, n_t, 64):
+            e = min(n_t, s + 64)
+            blk = np.where(m_zyx, vt[s:e], zero32)
+            sums_z[:, s:e] = blk.sum(axis=(2, 3), dtype=np.float64).T
+            sums_y[:, s:e] = blk.sum(axis=(1, 3), dtype=np.float64).T
+            sums_x[:, s:e] = blk.sum(axis=(1, 2), dtype=np.float64).T
+    else:
+        m_ext = m_bool[..., None]
+        zero32 = np.float32(0.0)
+        for s in range(0, n_t, 64):
+            e = min(n_t, s + 64)
+            blk = np.where(m_ext, raw4[..., s:e], zero32)
+            sums_x[:, s:e] = blk.sum(axis=(1, 2), dtype=np.float64)
+            sums_y[:, s:e] = blk.sum(axis=(0, 2), dtype=np.float64)
+            sums_z[:, s:e] = blk.sum(axis=(0, 1), dtype=np.float64)
+
+    means: list[np.ndarray] = []
+    valids: list[np.ndarray] = []
+    for sm, cnt in ((sums_x, counts_x), (sums_y, counts_y), (sums_z, counts_z)):
+        ok = cnt >= 20
+        m_ax = np.zeros_like(sm)
+        if np.any(ok):
+            m_ax[ok] = sm[ok] / cnt[ok, None].astype(np.float64)
+        means.append(m_ax)
+        valids.append(ok)
+    return means, valids
+
+
+def _interleave_scores_from_means(
+    means_by_ax: list[np.ndarray],
+    valid_by_ax: list[np.ndarray],
+) -> list[float]:
+    """Score per axis from precomputed slice-mean time series ``(N_ax, T)``."""
+    out: list[float] = []
+    for m_ax, ok_ax in zip(means_by_ax, valid_by_ax):
+        n_sl, n_t = m_ax.shape
+        if n_t == 0 or not np.any(ok_ax):
+            out.append(float("nan"))
+            continue
+        t = np.linspace(-1.0, 1.0, n_t, dtype=np.float64)
+        X = np.c_[np.ones(n_t, dtype=np.float64), t, t ** 2]
+        Q, _ = np.linalg.qr(X, mode="reduced")
+        y_ok = np.asarray(m_ax[ok_ax], dtype=np.float64)
+        y_det = y_ok - (y_ok @ Q) @ Q.T
+        sd = y_det.std(axis=1)
+        norm_rows = np.zeros((n_sl, n_t), dtype=np.float64)
+        valid_full = ok_ax.copy()
+        nz_sd = sd > 0
+        ok_indices = np.flatnonzero(ok_ax)
+        valid_full[ok_indices[~nz_sd]] = False
+        if np.any(nz_sd):
+            norm_rows[ok_indices[nz_sd]] = y_det[nz_sd] / sd[nz_sd, None]
+        tri = valid_full[:-2] & valid_full[1:-1] & valid_full[2:]
+        if not np.any(tri):
+            out.append(float("nan"))
+            continue
+        idx_i = np.flatnonzero(tri)
+        c2 = np.mean(norm_rows[idx_i] * norm_rows[idx_i + 2], axis=1)
+        c1 = np.mean(norm_rows[idx_i] * norm_rows[idx_i + 1], axis=1)
+        out.append(float(np.median(c2 - c1)))
+    return out
+
+
+def _remove_levels_on_means(means_by_ax: list[np.ndarray], levels: Optional[np.ndarray]) -> list[np.ndarray]:
+    if levels is None:
+        return means_by_ax
+    lev = np.asarray(levels).reshape(-1)
+    if means_by_ax and lev.size != means_by_ax[0].shape[1]:
+        raise ValueError(f"levels has {lev.size} entries for {means_by_ax[0].shape[1]} frames")
+    uniq = np.unique(lev)
+    sels = [lev == k for k in uniq]
+    out: list[np.ndarray] = []
+    for m_ax in means_by_ax:
+        grand = m_ax.mean(axis=1, keepdims=True)
+        res = m_ax.copy()
+        for sel in sels:
+            res[:, sel] -= res[:, sel].mean(axis=1, keepdims=True)
+        out.append(res + grand)
+    return out
+
+
 def interleave_scores(a4: np.ndarray, mask: np.ndarray) -> list:
     """Per voxel axis: ``median_i[corr(i, i+2) - corr(i, i+1)]`` of the detrended plane-mean time series."""
-    T = a4.shape[-1]
-    t = np.linspace(-1.0, 1.0, T)
-    X = np.c_[np.ones(T), t, t ** 2]
-    out = []
-    for ax in range(3):
-        ts = []
-        for i in range(a4.shape[ax]):
-            sl = [slice(None)] * 3
-            sl[ax] = i
-            mk = mask[tuple(sl)]
-            if mk.sum() < 20:
-                ts.append(None)
-                continue
-            y = a4[tuple(sl)][mk].mean(0).astype(np.float64)
-            y = y - X @ np.linalg.lstsq(X, y, rcond=None)[0]
-            sd = y.std()
-            ts.append(y / sd if sd > 0 else None)
-        d = [np.mean(ts[i] * ts[i + 2]) - np.mean(ts[i] * ts[i + 1]) for i in range(len(ts) - 2)
-             if ts[i] is not None and ts[i + 1] is not None and ts[i + 2] is not None]
-        out.append(float(np.median(d)) if d else float("nan"))
-    return out
+    means_by_ax, valid_by_ax = _plane_means_3axes(np.asarray(a4), mask)
+    return _interleave_scores_from_means(means_by_ax, valid_by_ax)
 
 
 def ghost_scores(mean3: np.ndarray, mask: np.ndarray) -> list:
@@ -181,14 +288,18 @@ def infer_slice_axis(image: Any, *, slice_axis: Any = None, sidecar: Any = None,
     spacing = np.asarray(image.spacing[:3], dtype=np.float64)
     thick = [float(spacing[a] / np.median(np.delete(spacing, a))) for a in range(3)]
     scores: dict = {"thickness_ratio": thick, "shape": shape}
-    a4 = _array4d(image)
-    T = a4.shape[-1]
+    T = int(image.shape[-1])
     il = None
     if T >= MIN_FRAMES_INTERLEAVE:
-        mask = _head_mask(a4.mean(-1))
-        r = _remove_levels(a4, levels)
-        il = interleave_scores(r, mask)
-        halves = [interleave_scores(r[..., :T // 2], mask), interleave_scores(r[..., T // 2:], mask)]
+        raw4, mean3 = _temporal_mean_fast(image)
+        mask = _head_mask(mean3)
+        means_raw, valids = _plane_means_3axes(raw4, mask)
+        means_r = _remove_levels_on_means(means_raw, levels)
+        il = _interleave_scores_from_means(means_r, valids)
+        halves = [
+            _interleave_scores_from_means([m[:, : T // 2] for m in means_r], valids),
+            _interleave_scores_from_means([m[:, T // 2 :] for m in means_r], valids),
+        ]
         scores.update(interleave=il, interleave_halves=halves)
     ithick = int(np.argmax(thick))
     if thick[ithick] >= THICK_RATIO:

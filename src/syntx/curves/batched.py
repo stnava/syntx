@@ -111,8 +111,7 @@ def _gaussian_toeplitz_kernels(sigmas: np.ndarray, n_pts: int) -> np.ndarray:
 
     pos = sig_flat > 0.0
     if not np.all(pos):
-        eye = np.eye(n_pts, dtype=np.float64)
-        out[~pos] = eye
+        out[~pos] = np.eye(n_pts, dtype=np.float64)
 
     if np.any(pos):
         sig_pos = sig_flat[pos]
@@ -129,18 +128,22 @@ def _gaussian_toeplitz_kernels(sigmas: np.ndarray, n_pts: int) -> np.ndarray:
             r_v = radii[valid_mask]
             max_r = int(r_v.max())
 
-            lags = np.arange(-max_r, max_r + 1, dtype=np.float64)[None, :]
-            in_win = np.abs(lags) <= r_v[:, None]
-            w_lags = np.where(in_win, np.exp(-0.5 * (lags / s_v[:, None]) ** 2), 0.0)
-            z_norm = np.maximum(w_lags.sum(axis=1), 1e-30)
+            # Evaluate 1-D non-negative lags 0..max_r once per unique kernel instead of (K, N, N) exp().
+            lags_pos = np.arange(max_r + 1, dtype=np.float64)[None, :]
+            in_win = lags_pos <= r_v[:, None]
+            w_pos = np.where(in_win, np.exp(-0.5 * (lags_pos / s_v[:, None]) ** 2), 0.0)
+            z_norm = np.maximum(w_pos[:, 0] + 2.0 * w_pos[:, 1:].sum(axis=1), 1e-30)
+            w_pos /= z_norm[:, None]
 
-            ii = np.arange(n_pts, dtype=np.int64)[:, None]
-            jj = np.arange(n_pts, dtype=np.int64)[None, :]
-            diff = (jj - ii)[None, :, :]
-            in_band = np.abs(diff) <= r_v[:, None, None]
-            W = np.where(in_band, np.exp(-0.5 * (diff / s_v[:, None, None]) ** 2), 0.0)
-            W /= z_norm[:, None, None]
-            out[pos_idx] = W
+            if max_r + 1 < n_pts:
+                w_pad = np.zeros((len(pos_idx), n_pts), dtype=np.float64)
+                w_pad[:, : max_r + 1] = w_pos
+            else:
+                w_pad = w_pos
+
+            grid_ix = np.arange(n_pts, dtype=np.int64)
+            idx_diff = np.abs(grid_ix[:, None] - grid_ix[None, :])
+            out[pos_idx] = w_pad[:, idx_diff]
 
     return out.reshape((*sigmas.shape, n_pts, n_pts))
 
@@ -445,7 +448,8 @@ def _open_curve_energy_batch(
     FQ_ns = np.swapaxes(FQ, 1, 2)
     FQm = FQ_ns[b_ix, i0] * (1.0 - w[..., None]) + FQ_ns[b_ix, i1] * w[..., None]
     FP_ns = np.swapaxes(FP, 1, 2)[:, None, :, :]
-    feat_diff = np.linalg.norm(FP_ns - FQm, axis=-1) ** power
+    feat_diff_sq = np.square(FP_ns - FQm).sum(axis=-1)
+    feat_diff = feat_diff_sq if power == 2.0 else (feat_diff_sq ** (0.5 * power))
 
     TQ_ns = np.swapaxes(TQ, 1, 2)
     w5 = w[..., None, None]
@@ -670,7 +674,11 @@ def match_open_curves_batch(
     d0_floor = np.maximum(float(distance_scale_rel) * 0.5 * (LP + LQ), spacing_mm)
 
     def _build_node_costs(Q_o: np.ndarray, FQ_o: np.ndarray, TQ_o: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        d2 = ((P_res[:, :, None, :] - Q_o[:, None, :, :]) ** 2).sum(axis=3)
+        p_c = P_res - P_res[:, :1, :]
+        q_c = Q_o - P_res[:, :1, :]
+        p2 = np.square(p_c).sum(axis=2)
+        q2 = np.square(q_c).sum(axis=2)
+        d2 = np.maximum(p2[:, :, None] + q2[:, None, :] - 2.0 * (p_c @ np.swapaxes(q_c, 1, 2)), 0.0)
         if distance_scale_mm is not None:
             L_x = np.maximum(float(distance_scale_mm), spacing_mm)
         else:
@@ -680,7 +688,8 @@ def match_open_curves_batch(
 
         FP_ns = np.swapaxes(FP, 1, 2)
         FQ_ns = np.swapaxes(FQ_o, 1, 2)
-        m_feat = np.linalg.norm(FP_ns[:, :, None, :] - FQ_ns[:, None, :, :], axis=3) ** power
+        f2 = np.square(FP_ns[:, :, None, :] - FQ_ns[:, None, :, :]).sum(axis=3)
+        m_feat = f2 if power == 2.0 else (f2 ** (0.5 * power))
 
         dot_all = (TP_ms @ np.swapaxes(TQ_o, 2, 3)).sum(axis=1)
         cos_grid = np.clip(dot_all / np.maximum(n_scales_used[:, None, None], 1.0), -1.0, 1.0)

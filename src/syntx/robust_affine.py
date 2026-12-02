@@ -2039,8 +2039,7 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
         min_i, max_i = float(fr0[0]), float(fr0[1])
 
         if (
-            not torch.is_grad_enabled()
-            and fi_idx4 is not None
+            fi_idx4 is not None
             and fi_w4 is not None
             and e.get('mov_idx_affine') is not None
             and 6 <= int(num_bins) <= 64
@@ -2051,36 +2050,69 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
             and n_pts > 0
         ):
             M_mov_idx, b_mov_idx = e['mov_idx_affine']
-            A_idx = torch.matmul(M_mov_idx.unsqueeze(0), A_m.detach())
-            c_idx = torch.matmul(teff_m.detach(), M_mov_idx.t()) + b_mov_idx.unsqueeze(0)
-            res_fused = rigid_sample_mattes_mi_3d(
-                e['mi'],
-                phys_p,
-                A_idx.unsqueeze(0),
-                c_idx.unsqueeze(0),
-                fi_idx4,
-                fi_w4,
-                num_bins=int(num_bins),
-                lo=min_i,
-                inv_span2_b=float(2.0 / (max_i - min_i + 1e-8)),
-                min_val=-1.0,
-                max_val=1.0,
-                pad=2.0,
-                return_overlap_stats=True,
-            )
-            if res_fused is not None:
-                losses_f, smooth_in_f, oob_relu_f = res_fused
-                losses_m = losses_f.squeeze(0)
-                smooth_in_m = smooth_in_f.squeeze(0)
-                oob_relu_m = oob_relu_f.squeeze(0)
-                if reg_terms is not None:
-                    losses_m = losses_m + reg_terms
-                ov_req = 0.84 * expected_ov if (is_internal_fov_pair or has_slab_asymmetry) else 0.65 * expected_ov
-                ov_def_m = F.relu(ov_req - smooth_in_m)
-                ov_w = 3.5 if (is_internal_fov_pair or has_slab_asymmetry) else 1.8
-                has_def_m = (ov_def_m.detach() > 0.0).to(losses_m.dtype)
-                losses_m = losses_m + ov_w * ov_def_m + (0.05 * has_def_m) * oob_relu_m
-                return losses_m
+            A_idx = torch.matmul(M_mov_idx.unsqueeze(0), A_m)
+            c_idx = torch.matmul(teff_m, M_mov_idx.t()) + b_mov_idx.unsqueeze(0)
+            inv_span2_v = float(2.0 / (max_i - min_i + 1e-8))
+            ov_req = 0.84 * expected_ov if (is_internal_fov_pair or has_slab_asymmetry) else 0.65 * expected_ov
+            ov_w = 3.5 if (is_internal_fov_pair or has_slab_asymmetry) else 1.8
+            if not torch.is_grad_enabled():
+                res_fused = rigid_sample_mattes_mi_3d(
+                    e['mi'],
+                    phys_p,
+                    A_idx.unsqueeze(0),
+                    c_idx.unsqueeze(0),
+                    fi_idx4,
+                    fi_w4,
+                    num_bins=int(num_bins),
+                    lo=min_i,
+                    inv_span2_b=inv_span2_v,
+                    min_val=-1.0,
+                    max_val=1.0,
+                    pad=2.0,
+                    return_overlap_stats=True,
+                )
+                if res_fused is not None:
+                    losses_f, smooth_in_f, oob_relu_f = res_fused
+                    losses_m = losses_f.squeeze(0)
+                    smooth_in_m = smooth_in_f.squeeze(0)
+                    oob_relu_m = oob_relu_f.squeeze(0)
+                    if reg_terms is not None:
+                        losses_m = losses_m + reg_terms
+                    ov_def_m = F.relu(ov_req - smooth_in_m)
+                    has_def_m = (ov_def_m.detach() > 0.0).to(losses_m.dtype)
+                    losses_m = losses_m + ov_w * ov_def_m + (0.05 * has_def_m) * oob_relu_m
+                    return losses_m
+            else:
+                res_fused = rigid_sample_mattes_mi_3d(
+                    e['mi'],
+                    phys_p,
+                    A_idx.unsqueeze(0),
+                    c_idx.unsqueeze(0),
+                    fi_idx4,
+                    fi_w4,
+                    num_bins=int(num_bins),
+                    lo=min_i,
+                    inv_span2_b=inv_span2_v,
+                    min_val=-1.0,
+                    max_val=1.0,
+                    pad=2.0,
+                    return_overlap_stats=False,
+                    _return_detached_overlap=True, exact_trilinear_grad=True,
+                )
+                if res_fused is not None:
+                    losses_f, smooth_in_f, _ = res_fused
+                    losses_m = losses_f.squeeze(0)
+                    if reg_terms is not None:
+                        losses_m = losses_m + reg_terms
+                    if bool((smooth_in_f.squeeze(0) <= ov_req + 1e-4).any().item()):
+                        y_phys_m = torch.matmul(phys_p.unsqueeze(0), A_m.transpose(1, 2)) + teff_m.unsqueeze(1)
+                        y_m = e['warp'](y_phys_m.reshape(-1, 3)).view(m_sz, n_pts, 3)
+                        max_abs_y_m = y_m.abs().amax(dim=-1)
+                        smooth_in_m = torch.sigmoid(20.0 * (1.02 - max_abs_y_m)).mean(dim=-1)
+                        ov_def_m = F.relu(ov_req - smooth_in_m)
+                        has_def_m = (ov_def_m.detach() > 0.0).to(losses_m.dtype)
+                        losses_m = losses_m + ov_w * ov_def_m + (0.05 * has_def_m) * F.relu(max_abs_y_m - 1.0).mean(dim=-1)
+                    return losses_m
 
         y_phys_m = torch.matmul(phys_p.unsqueeze(0), A_m.transpose(1, 2)) + teff_m.unsqueeze(1)
         y_m = e['warp'](y_phys_m.reshape(-1, 3)).view(m_sz, n_pts, 3)

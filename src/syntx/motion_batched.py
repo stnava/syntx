@@ -3194,8 +3194,7 @@ def _batched_rigid_register_pass_core(
         from .core.losses.mutual_information import _default_parzen_weights
 
         if (
-            not torch.is_grad_enabled()
-            and metric != "huber"
+            metric != "huber"
             and float(corr_weight) == 0.0
             and (design_model is None or not design_model.get("live"))
             and parzen_weights is _default_parzen_weights
@@ -3207,9 +3206,12 @@ def _batched_rigid_register_pass_core(
         ):
             t_in = t_param.index_select(0, active_idx) if use_sub else t_param
             om_in = omega.index_select(0, active_idx) if use_sub else omega
+            if not torch.is_grad_enabled():
+                t_in = t_in.detach()
+                om_in = om_in.detach()
             return _eval_multi_poses(
-                t_in.detach().unsqueeze(1),
-                om_in.detach().unsqueeze(1),
+                t_in.unsqueeze(1),
+                om_in.unsqueeze(1),
                 X_stage,
                 w_y_stage,
                 moving_tensor,
@@ -3314,17 +3316,19 @@ def _batched_rigid_register_pass_core(
         mov_grad_pair = None
         Xc = X_stage - C_phys
         if enc_on:
-            dY_det = _encoding_offset().detach()
+            dY_cur = _encoding_offset()
+            if not torch.is_grad_enabled():
+                dY_cur = dY_cur.detach()
             if use_sub:
-                dY_det = dY_det.index_select(0, active_idx)
-            t_eff_bm = t_bm + dY_det[:, None, :3]
-            om_eff_bm = om_bm + dY_det[:, None, 3:]
+                dY_cur = dY_cur.index_select(0, active_idx)
+            t_eff_bm = t_bm + dY_cur[:, None, :3]
+            om_eff_bm = om_bm + dY_cur[:, None, 3:]
         else:
             t_eff_bm = t_bm
             om_eff_bm = om_bm
 
         if pe_on:
-            a_pe_b, jac_pe_b = (x.detach() for x in pe_terms())
+            a_pe_b, jac_pe_b = pe_terms() if torch.is_grad_enabled() else (x.detach() for x in pe_terms())
             if use_sub:
                 a_pe_b = a_pe_b.index_select(0, active_idx)
                 jac_pe_b = jac_pe_b.index_select(0, active_idx)
@@ -3379,7 +3383,6 @@ def _batched_rigid_register_pass_core(
         M_idx, b_idx = idx_affine_for_level(level_stage, X_stage.device, X_stage.dtype)
         use_fused_sample_mi = bool(
             use_fast_mi
-            and not torch.is_grad_enabled()
             and float(corr_weight) == 0.0
             and int(num_bins) <= 64
             and moving_tensor.dtype == torch.float32
@@ -3388,7 +3391,8 @@ def _batched_rigid_register_pass_core(
             and Xc.device.type in ("mps", "cuda")
         )
         if use_fused_sample_mi:
-            n_blk_mi = max(1, (S_pts + _select_parzen_block_sz(S_pts) - 1) // _select_parzen_block_sz(S_pts))
+            mi_blk_sz = _select_parzen_block_sz(S_pts, n_cur * M_tot)
+            n_blk_mi = max(1, (S_pts + mi_blk_sz - 1) // mi_blk_sz)
             kk_mi = int(num_bins) * int(num_bins)
             max_q_by_jb = max(1, 134_217_728 // max(n_blk_mi * kk_mi, 1))
             b_chunk = max(1, min(n_cur, max(1, min(768, max_q_by_jb) // max(M_tot, 1))))

@@ -1196,6 +1196,8 @@ def motion_correction(
                       "encoding_pose_bias_mm_rad": None, "sampling": None,
                       "frame_converged": {}, "stages": [], "pe_b0_debias": None}  # batched backends
 
+    _capped_series_cache: Optional[Tuple[float, np.ndarray, ants.ANTsImage]] = None
+
     def _run_pass(
         current_ref: ants.ANTsImage,
         current_ref_idx: Optional[int],
@@ -1226,15 +1228,22 @@ def motion_correction(
         # robust_affine/ants.registration per frame.
         batched_results: Dict[int, Tuple[List[str], List[str]]] = {}
         _cap_mm = kwargs.get("resolution_cap_mm") if backend == "pytorch_batched" else None
+        _cap_img_cache: Dict[int, Tuple[ants.ANTsImage, ants.ANTsImage]] = {}
 
         def _cap(im: ants.ANTsImage) -> ants.ANTsImage:
             # Register on a copy resampled to at least ``resolution_cap_mm``; the rigid transform is a physical-space
             # transform, valid at native resolution (frames are still resampled from the native images below).
             if not _cap_mm:
                 return im
+            key = id(im)
+            hit = _cap_img_cache.get(key)
+            if hit is not None and hit[0] is im:
+                return hit[1]
             from .imaging_utils import cap_resolution_for_registration
 
-            return cap_resolution_for_registration(im, _cap_mm)
+            capped_im = cap_resolution_for_registration(im, _cap_mm)
+            _cap_img_cache[key] = (im, capped_im)
+            return capped_im
 
         in_mem_poses: Dict[int, dict] = {}
         if backend in ("pytorch_batched", "pytorch_batched_temporal", "pytorch_batched_adaptive"):
@@ -1286,16 +1295,25 @@ def motion_correction(
                             )
                         except (AcquisitionAxisUndecidable, ValueError):
                             slice_axis_vox = None
+                    vols_tzyx = (
+                        img_arr.T
+                        if (img_arr.dtype == np.float32 and img_arr.flags["F_CONTIGUOUS"])
+                        else np.ascontiguousarray(np.transpose(img_arr, (3, 2, 1, 0)), dtype=np.float32)
+                    )
                     if _cap_mm:
-                        frames_all = _get_frames()
-                        mov_imgs_arg = [_cap(frames_all[t]) for t in batch_indices]
-                        mov_zyx_arg = None
+                        nonlocal _capped_series_cache
+                        cap_val = float(_cap_mm)
+                        if _capped_series_cache is None or _capped_series_cache[0] != cap_val:
+                            from .pyramid import cap_series_zyx
+
+                            capped_all_zyx, capped_tpl = cap_series_zyx(
+                                vols_tzyx, frame0, cap_val, device=motion_device
+                            )
+                            _capped_series_cache = (cap_val, capped_all_zyx, capped_tpl)
+                        _, capped_all_zyx, capped_tpl = _capped_series_cache
+                        mov_zyx_arg = capped_all_zyx if len(batch_indices) == num_frames else capped_all_zyx[batch_indices]
+                        mov_imgs_arg = [capped_tpl] * len(batch_indices)
                     else:
-                        vols_tzyx = (
-                            img_arr.T
-                            if (img_arr.dtype == np.float32 and img_arr.flags["F_CONTIGUOUS"])
-                            else np.ascontiguousarray(np.transpose(img_arr, (3, 2, 1, 0)), dtype=np.float32)
-                        )
                         mov_zyx_arg = vols_tzyx if len(batch_indices) == num_frames else vols_tzyx[batch_indices]
                         mov_imgs_arg = [frame0] * len(batch_indices)
                     fwd_batch, inv_batch, batch_elapsed, pe_batch = batched_rigid_register_pass(

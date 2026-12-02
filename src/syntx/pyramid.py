@@ -626,6 +626,53 @@ def build_pyramid_jax(image, spacing: Sequence[float], levels: Sequence[float], 
 
 
 # ---------------------------------------------------------------------------------------------- ANTs wrapper
+def _plan_cap_ants_image(
+    shape: Tuple[int, ...],
+    spc: Tuple[float, ...],
+    max_resolution_mm: float,
+    min_voxels_per_axis: int = MIN_VOXELS_PER_AXIS,
+    policy: Union[str, PyramidPolicy] = DEFAULT_POLICY,
+) -> Optional[LevelPlan]:
+    """Compute the shared ``LevelPlan`` for resolution-capping a 2-D or 3-D grid, or ``None`` if no-op."""
+    dim = len(shape)
+    if min(spc) >= max_resolution_mm:
+        return None
+    safe = min(max_resolution_mm, min(n * s for n, s in zip(shape, spc)) / min_voxels_per_axis)
+    target = safe if safe > min(spc) else float(max_resolution_mm)
+    pol = get_policy(policy)
+    if pol.resample_finer:
+        plan = plan_resample(shape[::-1], spc, target, floor=min_voxels_per_axis)
+    else:
+        axes = _plan_axes(shape, spc, target, floor_eff=min_voxels_per_axis, align_corners=pol.align_corners, resample_finer=pol.resample_finer)
+        if all(a[3] == 'identity' for a in axes):
+            return None
+        f_xyz = tuple(a[1] for a in axes)
+        plan = LevelPlan(
+            level=target,
+            shape_zyx=tuple(a[0] for a in axes)[::-1],
+            spacing_xyz=tuple(f * s for f, s in zip(f_xyz, spc)),
+            f_xyz=f_xyz,
+            off_xyz=tuple(a[2] for a in axes),
+            modes_xyz=tuple(a[3] for a in axes),
+            sigma_vox_zyx=(0.0,) * dim,
+            native_shape_zyx=shape[::-1],
+            native_spacing_xyz=spc,
+            is_identity=all(a[3] == 'identity' for a in axes),
+        )
+    return None if plan.is_identity else plan
+
+
+def _cap_origin(image: Any, plan: LevelPlan, dim: int) -> Tuple[float, ...]:
+    spc = tuple(float(s) for s in image.spacing[:dim])
+    return tuple(
+        float(x) for x in (
+            np.asarray(image.origin, dtype=np.float64)[:dim]
+            + np.asarray(image.direction, dtype=np.float64)[:dim, :dim]
+            @ (np.asarray(plan.off_xyz, dtype=np.float64) * np.asarray(spc, dtype=np.float64))
+        )
+    )
+
+
 def cap_ants_image(
     image,
     max_resolution_mm: float,
@@ -647,45 +694,73 @@ def cap_ants_image(
     if dim not in (2, 3):
         raise PyramidLevelError(f"cap_ants_image supports 2-D and 3-D images, got {dim}-D")
     spc = tuple(float(s) for s in image.spacing[:dim])
-    if min(spc) >= max_resolution_mm:
-        return image
     shape = tuple(int(n) for n in image.shape[:dim])
-    safe = min(max_resolution_mm, min(n * s for n, s in zip(shape, spc)) / min_voxels_per_axis)
-    target = safe if safe > min(spc) else float(max_resolution_mm)
-    pol = get_policy(policy)
-    if pol.resample_finer:
-        plan = plan_resample(shape[::-1], spc, target, floor=min_voxels_per_axis)
-    else:
-        axes = _plan_axes(shape, spc, target, floor_eff=min_voxels_per_axis, align_corners=pol.align_corners, resample_finer=pol.resample_finer)
-        if all(a[3] == 'identity' for a in axes):
-            return image
-        f_xyz = tuple(a[1] for a in axes)
-        plan = LevelPlan(
-            level=target,
-            shape_zyx=tuple(a[0] for a in axes)[::-1],
-            spacing_xyz=tuple(f * s for f, s in zip(f_xyz, spc)),
-            f_xyz=f_xyz,
-            off_xyz=tuple(a[2] for a in axes),
-            modes_xyz=tuple(a[3] for a in axes),
-            sigma_vox_zyx=(0.0,) * dim,
-            native_shape_zyx=shape[::-1],
-            native_spacing_xyz=spc,
-            is_identity=all(a[3] == 'identity' for a in axes),
-        )
-    if plan.is_identity:
+    plan = _plan_cap_ants_image(shape, spc, max_resolution_mm, min_voxels_per_axis, policy)
+    if plan is None:
         return image
     perm = tuple(range(dim))[::-1]                                    # ANTs (x, y[, z]) <-> tensor (z, y, x)
     arr = torch.from_numpy(np.ascontiguousarray(image.numpy().astype(np.float32).transpose(perm)))[None, None]
     out = _apply_torch(arr, plan)[0, 0].numpy().transpose(perm)
-    new_origin = tuple(
-        float(x) for x in (
-            np.asarray(image.origin, dtype=np.float64)[:dim]
-            + np.asarray(image.direction, dtype=np.float64)[:dim, :dim]
-            @ (np.asarray(plan.off_xyz, dtype=np.float64) * np.asarray(spc, dtype=np.float64))
-        )
-    )
+    new_origin = _cap_origin(image, plan, dim)
     return ants.from_numpy(np.ascontiguousarray(out).astype(image.numpy().dtype),
                            origin=new_origin, spacing=plan.spacing_xyz, direction=image.direction)
+
+
+def cap_series_zyx(
+    vols_tzyx: np.ndarray,
+    template_img3d: Any,
+    max_resolution_mm: float,
+    min_voxels_per_axis: int = MIN_VOXELS_PER_AXIS,
+    policy: Union[str, PyramidPolicy] = DEFAULT_POLICY,
+    device: Optional[Union[str, torch.device]] = None,
+) -> Tuple[np.ndarray, Any]:
+    """Batched physical-space resolution cap matching ``cap_ants_image`` for ``(B, Z, Y, X)`` volumes.
+
+    Returns ``(capped_tzyx_f32, template_header_img3d)`` so registration passes consume ``_moving_zyx``
+    directly without allocating/resampling ``B`` individual ``ANTsImage`` objects on CPU.
+    """
+    import ants
+
+    dim = int(template_img3d.dimension)
+    if dim != 3:
+        raise PyramidLevelError(f"cap_series_zyx supports 3-D frame templates only, got {dim}-D")
+    spc = tuple(float(s) for s in template_img3d.spacing[:dim])
+    shape = tuple(int(n) for n in template_img3d.shape[:dim])
+    plan = _plan_cap_ants_image(shape, spc, max_resolution_mm, min_voxels_per_axis, policy)
+    n_vol = int(vols_tzyx.shape[0])
+    if plan is None:
+        return (
+            vols_tzyx if (vols_tzyx.dtype == np.float32 and vols_tzyx.flags["C_CONTIGUOUS"])
+            else np.ascontiguousarray(vols_tzyx, dtype=np.float32),
+            template_img3d,
+        )
+    new_origin = _cap_origin(template_img3d, plan, dim)
+    out_shape_xyz = tuple(int(n) for n in plan.shape_zyx[::-1])
+    tpl_out = ants.from_numpy(
+        np.zeros(out_shape_xyz, dtype=np.float32),
+        origin=new_origin,
+        spacing=plan.spacing_xyz,
+        direction=template_img3d.direction,
+    )
+    if n_vol == 0:
+        return np.empty((0, *plan.shape_zyx), dtype=np.float32), tpl_out
+
+    dev = torch.device("cpu") if device is None else torch.device(device)
+    in_vox = int(np.prod(plan.native_shape_zyx))
+    out_vox = int(np.prod(plan.shape_zyx))
+    max_elems = 48_000_000 if dev.type in ("mps", "cuda") else 24_000_000
+    chunk = max(1, min(n_vol, max_elems // max(max(in_vox, out_vox), 1)))
+    out_tzyx = np.empty((n_vol, *plan.shape_zyx), dtype=np.float32)
+    with torch.no_grad():
+        for s in range(0, n_vol, chunk):
+            e = min(n_vol, s + chunk)
+            sub_np = vols_tzyx[s:e]
+            if not (sub_np.dtype == np.float32 and sub_np.flags["C_CONTIGUOUS"]):
+                sub_np = np.ascontiguousarray(sub_np, dtype=np.float32)
+            t_in = torch.from_numpy(sub_np).unsqueeze(1).to(device=dev, dtype=torch.float32)
+            t_out = _apply_torch(t_in, plan).squeeze(1)
+            out_tzyx[s:e] = t_out.detach().cpu().numpy() if dev.type != "cpu" else t_out.numpy()
+    return out_tzyx, tpl_out
 
 
 def plan_scale_space_levels(
