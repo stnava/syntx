@@ -1735,3 +1735,152 @@ def test_fused_bspline_3d_cuda_mps_twin_parity(monkeypatch):
     assert float((got_aff - ref_aff).abs().max().item()) < 2e-5
 
 
+def test_rigid_trilinear_sample_points_3d_cuda_mps_twin_parity(monkeypatch):
+    """Dual-backend CUDA NVRTC host-compiled twin & live MPS parity for ``rigid_trilinear_sample_points_3d``."""
+    from syntx.core.grid import _image_spatial_gradient, grid_sample_nd
+    from syntx.motion_batched import _batched_rodrigues, _compute_idx_affine, _fold_rigid_to_idx
+    from syntx.pyramid import prebuild_warp
+
+    rng = np.random.default_rng(20261202)
+    b_sz, nz, ny, nx = 3, 14, 16, 15
+    mov_np = rng.normal(0.5, 0.25, size=(b_sz, nz, ny, nx)).astype(np.float32)
+    xc_np = rng.uniform(-22.0, 22.0, size=(320, 3)).astype(np.float32)
+    c_phys_np = np.array([3.5, -2.0, 1.5], dtype=np.float32)
+    origin = (-14.0, -18.0, -10.0)
+    spacing = (1.8, 2.0, 2.2)
+    theta = 0.27
+    direction = np.array(
+        [
+            [np.cos(theta), -np.sin(theta), 0.08],
+            [np.sin(theta), np.cos(theta), -0.05],
+            [-0.04, 0.07, 0.99],
+        ],
+        dtype=np.float64,
+    )
+    q_dir, _ = np.linalg.qr(direction)
+    f_m, o_m = (2.0, 2.0, 2.0), (0.5, 0.5, 0.5)
+    p_vec_np = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+    t_init = np.array([[1.2, -0.7, 0.4], [-0.5, 1.4, -0.8], [0.2, 0.3, 1.1]], dtype=np.float32)
+    w_init = np.array([[0.08, -0.05, 0.04], [-0.04, 0.09, -0.03], [0.02, -0.06, 0.07]], dtype=np.float32)
+    a_pe_init = np.array(
+        [
+            [0.45, 0.02, -0.015, 0.01],
+            [-0.3, -0.01, 0.025, -0.015],
+            [0.2, 0.015, 0.01, -0.02],
+        ],
+        dtype=np.float32,
+    )
+    gain_init = np.array([1.05, 0.92, 1.13], dtype=np.float32)
+    t_bm_init = rng.normal(0.0, 1.2, size=(b_sz, 5, 3)).astype(np.float32)
+    w_bm_init = rng.normal(0.0, 0.12, size=(b_sz, 5, 3)).astype(np.float32)
+    sc_bm_init = rng.uniform(0.85, 1.15, size=(b_sz, 5)).astype(np.float32)
+    weights_1 = rng.normal(0.0, 0.3, size=(b_sz, 320)).astype(np.float32)
+
+    def _run_reference_cpu():
+        mov = torch.tensor(mov_np, dtype=torch.float32)
+        grad_I = _image_spatial_gradient(mov.unsqueeze(1))
+        xc = torch.tensor(xc_np, dtype=torch.float32)
+        c_phys = torch.tensor(c_phys_np, dtype=torch.float32)
+        p_vec = torch.tensor(p_vec_np, dtype=torch.float32)
+        t = torch.tensor(t_init, dtype=torch.float32, requires_grad=True)
+        w = torch.tensor(w_init, dtype=torch.float32, requires_grad=True)
+        a_pe = torch.tensor(a_pe_init, dtype=torch.float32, requires_grad=True)
+        gt = torch.tensor(gain_init, dtype=torch.float32)
+        R = _batched_rodrigues(w)
+        y_phys = torch.einsum("bij,sj->bsi", R, xc) + c_phys + t.unsqueeze(1)
+        disp = a_pe[:, 0:1] + torch.einsum("bsi,bi->bs", y_phys - c_phys, a_pe[:, 1:4])
+        y_pe = y_phys + disp.unsqueeze(-1) * p_vec
+        warp_fn = prebuild_warp(origin, q_dir, spacing, f_m, o_m, (nz, ny, nx), device=mov.device, dtype=torch.float32)
+        grid = warp_fn(y_pe).view(b_sz, 1, 1, -1, 3)
+        jac = 1.0 + a_pe[:, 1:4] @ p_vec
+        out = grid_sample_nd(
+            mov.unsqueeze(1), grid, mode="bilinear", padding_mode="zeros", align_corners=True,
+            interpolator="linear", use_analytical_gradients=True, precomputed_grad_I=grad_I,
+        ).reshape(b_sz, -1) * (jac * gt).unsqueeze(1)
+        (out * torch.tensor(weights_1, dtype=torch.float32)).sum().backward()
+
+        with torch.no_grad():
+            q_len = b_sz * 5
+            t_b = torch.tensor(t_bm_init, dtype=torch.float32).reshape(q_len, 3)
+            w_b = torch.tensor(w_bm_init, dtype=torch.float32).reshape(q_len, 3)
+            R_b = _batched_rodrigues(w_b)
+            y_bm = torch.einsum("qij,sj->qsi", R_b, xc) + c_phys + t_b.unsqueeze(1)
+            grid_bm = warp_fn(y_bm).view(b_sz, 5, 1, 320, 3)
+            out_bm = grid_sample_nd(
+                mov.unsqueeze(1), grid_bm, mode="bilinear", padding_mode="zeros", align_corners=True,
+                interpolator="linear", use_analytical_gradients=True, precomputed_grad_I=grad_I,
+            ).reshape(b_sz, 5, 320) * torch.tensor(sc_bm_init, dtype=torch.float32).unsqueeze(-1)
+        return out.detach(), t.grad.detach(), w.grad.detach(), a_pe.grad.detach(), out_bm.detach()
+
+    ref_out, ref_gt, ref_gw, ref_ga, ref_bm = _run_reference_cpu()
+
+    def _run_fused_on_device(dev):
+        mov = torch.tensor(mov_np, dtype=torch.float32, device=dev)
+        xc = torch.tensor(xc_np, dtype=torch.float32, device=dev)
+        c_phys = torch.tensor(c_phys_np, dtype=torch.float32, device=dev)
+        p_vec = torch.tensor(p_vec_np, dtype=torch.float32, device=dev)
+        m_idx, b_idx = _compute_idx_affine(origin, q_dir, spacing, f_m, o_m, device=dev, dtype=torch.float32)
+
+        t = torch.tensor(t_init, dtype=torch.float32, device=dev, requires_grad=True)
+        w = torch.tensor(w_init, dtype=torch.float32, device=dev, requires_grad=True)
+        a_pe = torch.tensor(a_pe_init, dtype=torch.float32, device=dev, requires_grad=True)
+        gt = torch.tensor(gain_init, dtype=torch.float32, device=dev)
+        R = _batched_rodrigues(w)
+        a_idx, c_idx = _fold_rigid_to_idx(R, t, c_phys, m_idx, b_idx, a_pe=a_pe, p_vec=p_vec)
+        jac = 1.0 + a_pe[:, 1:4] @ p_vec
+        out = K.rigid_trilinear_sample_points_3d(mov, xc, a_idx, c_idx, scale_q=jac * gt)
+        assert out is not None
+        (out * torch.tensor(weights_1, dtype=torch.float32, device=dev)).sum().backward()
+
+        with torch.no_grad():
+            t_b = torch.tensor(t_bm_init, dtype=torch.float32, device=dev).reshape(b_sz * 5, 3)
+            w_b = torch.tensor(w_bm_init, dtype=torch.float32, device=dev).reshape(b_sz * 5, 3)
+            R_b = _batched_rodrigues(w_b)
+            a_bm, c_bm = _fold_rigid_to_idx(R_b, t_b, c_phys, m_idx, b_idx)
+            out_bm = K.rigid_trilinear_sample_points_3d(
+                mov,
+                xc,
+                a_bm.view(b_sz, 5, 3, 3),
+                c_bm.view(b_sz, 5, 3),
+                scale_q=torch.tensor(sc_bm_init, dtype=torch.float32, device=dev),
+            )
+            assert out_bm is not None
+        return (
+            out.detach().cpu(),
+            t.grad.detach().cpu(),
+            w.grad.detach().cpu(),
+            a_pe.grad.detach().cpu(),
+            out_bm.detach().cpu(),
+        )
+
+    # 1. Host-compiled CUDA C++ twin
+    with monkeypatch.context() as mp:
+        mp.delenv("SYNTX_DISABLE_CUSTOM_KERNELS", raising=False)
+        mp.setattr(K, "_DISABLE_CUSTOM_KERNELS", False)
+        mp.setattr(K, "_CUDA_NVRTC_FAILED", False)
+        mp.setattr(K, "_CUDA_KERNEL_CACHE", {})
+        mp.setattr(K, "has_mps_shader_backend", lambda device=None: False)
+        mp.setattr(K, "has_cuda_nvrtc_backend", lambda device=None: not K._custom_kernels_disabled())
+        mp.setattr(torch.cuda, "_compile_kernel", _make_host_cuda_compiler(), raising=False)
+
+        c1 = _run_fused_on_device(torch.device("cpu"))
+        c2 = _run_fused_on_device(torch.device("cpu"))
+        assert ("r2_3d", "rigid_sample_pts_fwd_3d") in K._CUDA_KERNEL_CACHE
+        assert ("r2_3d", "rigid_sample_pts_bwd_3d") in K._CUDA_KERNEL_CACHE
+        for a, b in zip(c1, c2):
+            assert torch.equal(a, b)
+        for got, ref in zip(c1, (ref_out, ref_gt, ref_gw, ref_ga, ref_bm)):
+            assert float((got - ref).abs().max().item()) < 2e-5
+
+    # 2. Live Metal MPS parity & determinism
+    if torch.backends.mps.is_available():
+        m1 = _run_fused_on_device(torch.device("mps"))
+        m2 = _run_fused_on_device(torch.device("mps"))
+        for a, b in zip(m1, m2):
+            assert torch.equal(a, b)
+        for got, ref in zip(m1, (ref_out, ref_gt, ref_gw, ref_ga, ref_bm)):
+            assert float((got - ref).abs().max().item()) < 2e-5
+
+
+

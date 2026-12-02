@@ -44,6 +44,7 @@ from .core.optimizers import PointStepTracker
 from .core.parameter_scales import ParamAxis, probe_manifold, rigid_axes, rotation_axis_scale, rotation_axis_scales
 from .pyramid import build_pyramid, prebuild_warp
 from .core.grid import grid_sample_nd, _image_spatial_gradient
+from .core.kernels import rigid_trilinear_sample_points_3d
 
 
 def _batched_rodrigues(omega: torch.Tensor) -> torch.Tensor:
@@ -61,6 +62,50 @@ def _batched_rodrigues(omega: torch.Tensor) -> torch.Tensor:
     sin_t = torch.sin(theta).unsqueeze(-1)
     cos_t = torch.cos(theta).unsqueeze(-1)
     return I + sin_t * K + (1.0 - cos_t) * torch.bmm(K, K)
+
+
+def _compute_idx_affine(
+    origin,
+    direction,
+    spacing,
+    f_m,
+    o_m,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Build ``(M_idx (3, 3), b_idx (3,))`` mapping physical ``(x, y, z)`` directly to
+    continuous moving voxel index ``(ix, iy, iz)`` matching ``prebuild_warp``."""
+    dir_inv_np = np.linalg.inv(np.asarray(direction, dtype=np.float64).reshape(3, 3))
+    sp_np = np.asarray(spacing, dtype=np.float64).reshape(3)
+    f_np = np.asarray(f_m, dtype=np.float64).reshape(3)
+    o_np = np.asarray(o_m, dtype=np.float64).reshape(3)
+    orig_np = np.asarray(origin, dtype=np.float64).reshape(3)
+    m_np = dir_inv_np / (sp_np[:, None] * f_np[:, None])
+    b_np = -(m_np @ orig_np) - (o_np / f_np)
+    return torch.as_tensor(m_np, dtype=dtype, device=device), torch.as_tensor(b_np, dtype=dtype, device=device)
+
+
+def _fold_rigid_to_idx(
+    R: torch.Tensor,
+    t: torch.Tensor,
+    C_phys: torch.Tensor,
+    M_idx: torch.Tensor,
+    b_idx: torch.Tensor,
+    a_pe: Optional[torch.Tensor] = None,
+    p_vec: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fold rigid ``(R, t)``, center ``C_phys``, optional PE-eddy affine ``a_pe`` along ``p_vec``,
+    and physical->index transform ``(M_idx, b_idx)`` into ``(A_idx, c_idx)`` for ``Xc``."""
+    if a_pe is None:
+        a_idx = torch.matmul(M_idx, R)
+        c_idx = torch.matmul(C_phys + t, M_idx.T) + b_idx
+        return a_idx, c_idx
+    eye3 = torch.eye(3, device=R.device, dtype=R.dtype).unsqueeze(0)
+    E = eye3 + p_vec.view(1, 3, 1) * a_pe[:, 1:4].unsqueeze(1)
+    a_idx = torch.matmul(M_idx, torch.bmm(E, R))
+    t_pe = torch.bmm(E, t.unsqueeze(-1)).squeeze(-1) + a_pe[:, 0:1] * p_vec.view(1, 3)
+    c_idx = torch.matmul(C_phys + t_pe, M_idx.T) + b_idx
+    return a_idx, c_idx
 
 
 def _auto_device() -> str:
@@ -2382,6 +2427,19 @@ def _batched_rigid_register_pass_core(
                                                     f_m, o_m, shp_zyx, device=y_phys.device, dtype=y_phys.dtype)
         return fn(y_phys)
 
+    _idx_warp_cache = {}
+
+    def idx_affine_for_level(level, device, dtype):
+        """Cached ``(M_idx (3, 3), b_idx (3,))`` mapping physical ``(x, y, z)`` -> voxel indices ``(ix, iy, iz)``."""
+        ckey = (level, str(device), dtype)
+        pair = _idx_warp_cache.get(ckey)
+        if pair is None:
+            f_m, o_m = _lvl_geom.get(level, ((1.0,) * 3, (0.0,) * 3))
+            pair = _idx_warp_cache[ckey] = _compute_idx_affine(
+                _orig_tup, _dir_np, _sp_tup, f_m, o_m, device=device, dtype=dtype
+            )
+        return pair
+
     _pyramid_cache = {}
     _grad_I_cache = {}
 
@@ -2995,7 +3053,28 @@ def _batched_rigid_register_pass_core(
             gain_t.copy_(g)
             gain_log.append(g.detach().cpu().numpy().astype(float).tolist())
 
-    _act_slice_cache: dict = {"key": None, "act_ref": None, "mov": None, "grad": None, "wy_key": None, "fi_i": None, "fi_w": None}
+    _act_slice_cache: dict = {
+        "key": None,
+        "act_ref": None,
+        "mov": None,
+        "grad": None,
+        "mov_raw_key": None,
+        "mov_raw": None,
+        "wy_key": None,
+        "fi_i": None,
+        "fi_w": None,
+    }
+
+    def _get_mov_only_sub(moving_tensor, active_idx):
+        use_sub = active_idx is not None and int(active_idx.numel()) < B
+        if use_sub:
+            ckey = (id(moving_tensor), id(active_idx))
+            if _act_slice_cache["mov_raw_key"] != ckey:
+                _act_slice_cache["mov_raw_key"] = ckey
+                _act_slice_cache["act_ref"] = active_idx
+                _act_slice_cache["mov_raw"] = moving_tensor.index_select(0, active_idx)
+            return _act_slice_cache["mov_raw"]
+        return moving_tensor
 
     def _get_mov_grad_sub(moving_tensor, active_idx):
         use_sub = active_idx is not None and int(active_idx.numel()) < B
@@ -3024,12 +3103,32 @@ def _batched_rigid_register_pass_core(
             return t_eff.new_zeros((0, int(X_stage.shape[0])))
         R = _batched_rodrigues(om_eff)
         Xc = X_stage - C_phys
-        y_phys = torch.einsum("bij,sj->bsi", R, Xc) + C_phys + t_eff.unsqueeze(1)
+        a_pe = None
+        jac_pe = None
         if pe_on:
             a_pe, jac_pe = pe_terms()
             if use_sub:
                 a_pe = a_pe.index_select(0, active_idx)
                 jac_pe = jac_pe.index_select(0, active_idx)
+        gt = (gain_t.index_select(0, active_idx) if use_sub else gain_t) if frame_gain else None
+
+        mov_sub = _get_mov_only_sub(moving_tensor, active_idx if use_sub else None)
+        M_idx, b_idx = idx_affine_for_level(level_stage, X_stage.device, X_stage.dtype)
+        a_idx, c_idx = _fold_rigid_to_idx(R, t_eff, C_phys, M_idx, b_idx, a_pe=a_pe, p_vec=p_vec if pe_on else None)
+        if pe_on and frame_gain:
+            scale_q = jac_pe * gt
+        elif pe_on:
+            scale_q = jac_pe
+        elif frame_gain:
+            scale_q = gt
+        else:
+            scale_q = None
+        warped = rigid_trilinear_sample_points_3d(mov_sub, Xc, a_idx, c_idx, scale_q=scale_q)
+        if warped is not None:
+            return warped
+
+        y_phys = torch.einsum("bij,sj->bsi", R, Xc) + C_phys + t_eff.unsqueeze(1)
+        if pe_on:
             y_phys = apply_pe(y_phys, a_pe)
         grid_norm = warp_to_moving_norm(y_phys, shape_stage, level=level_stage)
         grid = grid_norm.view(n_cur, 1, 1, -1, 3)
@@ -3041,7 +3140,6 @@ def _batched_rigid_register_pass_core(
         if pe_on:
             warped = warped * jac_pe.unsqueeze(1)
         if frame_gain:
-            gt = gain_t.index_select(0, active_idx) if use_sub else gain_t
             warped = warped * gt.unsqueeze(1)
         return warped
 
@@ -3182,7 +3280,8 @@ def _batched_rigid_register_pass_core(
         if n_cur == 0 or M_tot == 0:
             return t_bm.new_zeros((n_cur, M_tot))
 
-        mov_in, grad_in = _get_mov_grad_sub(moving_tensor, sub_idx)
+        mov_sub = _get_mov_only_sub(moving_tensor, sub_idx)
+        mov_grad_pair = None
         Xc = X_stage - C_phys
         if enc_on:
             dY_det = _encoding_offset().detach()
@@ -3201,6 +3300,14 @@ def _batched_rigid_register_pass_core(
                 jac_pe_b = jac_pe_b.index_select(0, active_idx)
         if frame_gain:
             gt_b = gain_t.index_select(0, active_idx) if use_sub else gain_t
+        if pe_on and frame_gain:
+            scale_all_b = jac_pe_b * gt_b
+        elif pe_on:
+            scale_all_b = jac_pe_b
+        elif frame_gain:
+            scale_all_b = gt_b
+        else:
+            scale_all_b = None
         hb_sub = (hi_b.index_select(0, active_idx) if use_sub else hi_b) if hi_b is not None else None
 
         fv_sub = (
@@ -3239,7 +3346,9 @@ def _batched_rigid_register_pass_core(
             else:
                 fi_idx4, fi_w4 = _extract_sparse4_from_fixed_weights(wy_sub)
 
-        b_chunk = max(1, min(n_cur, 6_000_000 // max(M_tot * S_pts, 1)))
+        M_idx, b_idx = idx_affine_for_level(level_stage, X_stage.device, X_stage.dtype)
+        b_chunk_limit = 18_000_000 if (moving_tensor.dtype == torch.float32 and moving_tensor.device.type in ("mps", "cuda")) else 6_000_000
+        b_chunk = max(1, min(n_cur, b_chunk_limit // max(M_tot * S_pts, 1)))
         fs_all = _scale(fv_sub, fv_sub.dim() == 2, active_idx=sub_idx) if (metric == "huber" and fv_sub is not None) else None
         dense_fw_sub = getattr(fi_w4, "_dense_fw", None) if use_fast_mi else None
         out_chunks = []
@@ -3248,22 +3357,35 @@ def _batched_rigid_register_pass_core(
             bc = b1 - b0
             q_len = bc * M_tot
             R_c = _batched_rodrigues(om_eff_bm[b0:b1].reshape(q_len, 3))
-            y_phys = torch.einsum("qij,sj->qsi", R_c, Xc) + C_phys + t_eff_bm[b0:b1].reshape(q_len, 3).unsqueeze(1)
-            if pe_on:
-                a_rep = a_pe_b[b0:b1].unsqueeze(1).expand(bc, M_tot, 4).reshape(q_len, 4)
-                y_phys = apply_pe(y_phys, a_rep)
-            grid_norm = warp_to_moving_norm(y_phys, shape_stage, level=level_stage)
-            grid = grid_norm.view(bc, M_tot, 1, S_pts, 3)
-            mov_c = mov_in if bc == n_cur else mov_in[b0:b1]
-            grad_c = grad_in if (grad_in is None or bc == n_cur) else grad_in[b0:b1]
-            warped_bm = grid_sample_nd(
-                mov_c, grid, mode="bilinear", padding_mode="zeros", align_corners=True,
-                interpolator="linear", use_analytical_gradients=True, precomputed_grad_I=grad_c,
-            ).reshape(bc, M_tot, S_pts)
-            if pe_on:
-                warped_bm = warped_bm * jac_pe_b[b0:b1].view(bc, 1, 1)
-            if frame_gain:
-                warped_bm = warped_bm * gt_b[b0:b1].view(bc, 1, 1)
+            t_c = t_eff_bm[b0:b1].reshape(q_len, 3)
+            a_rep = a_pe_b[b0:b1].unsqueeze(1).expand(bc, M_tot, 4).reshape(q_len, 4) if pe_on else None
+            a_q, c_q = _fold_rigid_to_idx(
+                R_c, t_c, C_phys, M_idx, b_idx, a_pe=a_rep, p_vec=p_vec if pe_on else None
+            )
+            scale_c = None if scale_all_b is None else scale_all_b[b0:b1].view(bc, 1).expand(bc, M_tot)
+            mov_raw_c = mov_sub if bc == n_cur else mov_sub[b0:b1]
+            warped_bm = rigid_trilinear_sample_points_3d(
+                mov_raw_c, Xc, a_q.view(bc, M_tot, 3, 3), c_q.view(bc, M_tot, 3), scale_q=scale_c
+            )
+            if warped_bm is None:
+                if mov_grad_pair is None:
+                    mov_grad_pair = _get_mov_grad_sub(moving_tensor, sub_idx)
+                mov_in, grad_in = mov_grad_pair
+                y_phys = torch.einsum("qij,sj->qsi", R_c, Xc) + C_phys + t_c.unsqueeze(1)
+                if pe_on:
+                    y_phys = apply_pe(y_phys, a_rep)
+                grid_norm = warp_to_moving_norm(y_phys, shape_stage, level=level_stage)
+                grid = grid_norm.view(bc, M_tot, 1, S_pts, 3)
+                mov_c = mov_in if bc == n_cur else mov_in[b0:b1]
+                grad_c = grad_in if (grad_in is None or bc == n_cur) else grad_in[b0:b1]
+                warped_bm = grid_sample_nd(
+                    mov_c, grid, mode="bilinear", padding_mode="zeros", align_corners=True,
+                    interpolator="linear", use_analytical_gradients=True, precomputed_grad_I=grad_c,
+                ).reshape(bc, M_tot, S_pts)
+                if pe_on:
+                    warped_bm = warped_bm * jac_pe_b[b0:b1].view(bc, 1, 1)
+                if frame_gain:
+                    warped_bm = warped_bm * gt_b[b0:b1].view(bc, 1, 1)
             if hb_sub is not None:
                 ws_bm = (warped_bm - lo) / (hb_sub[b0:b1].view(bc, 1, 1) - lo + 1e-8) * 2.0 - 1.0
             else:
@@ -4327,6 +4449,8 @@ def batched_group_bias_register_pass(
     # schedule shape (point-sampling fraction only, never true downsampling).
     schedule = [dict(st) for st in _GROUP_BIAS_SCHEDULE]
 
+    _idx1_gb = {}
+
     def compute_loss(X_stage, w_y_stage, moving_tensor, shape_stage, level_stage=1,
                       fixed_vals_stage=None, corr_weight=0.0):
         R_frame = _batched_rodrigues(omega)
@@ -4349,12 +4473,25 @@ def batched_group_bias_register_pass(
         R_total = torch.bmm(R_eff_group, R_frame)
         t_total = torch.einsum("bij,bj->bi", R_eff_group, t_param) + t_eff_group
 
-        y_phys = torch.einsum("bij,sj->bsi", R_total, Xc) + C_phys + t_total.unsqueeze(1)
-        grid_norm = warp_to_moving_norm(y_phys, shape_stage, level=level_stage)
-        grid = grid_norm.view(B, 1, 1, -1, 3)
-        warped = grid_sample_nd(moving_tensor.unsqueeze(1), grid, mode="bilinear",
-                                 padding_mode="zeros", align_corners=True,
-                                 interpolator="linear", use_analytical_gradients=True).reshape(B, -1)
+        if level_stage != 1:
+            raise ValueError(f"batched_group_bias_register_pass has no pyramid; level {level_stage} was requested (only level 1 exists)")
+        ckey = (str(X_stage.device), X_stage.dtype)
+        pair_gb = _idx1_gb.get(ckey)
+        if pair_gb is None:
+            pair_gb = _idx1_gb[ckey] = _compute_idx_affine(
+                reference_img.origin, reference_img.direction, reference_img.spacing,
+                (1.0,) * 3, (0.0,) * 3, device=X_stage.device, dtype=X_stage.dtype,
+            )
+        m_idx_gb, b_idx_gb = pair_gb
+        a_idx_gb, c_idx_gb = _fold_rigid_to_idx(R_total, t_total, C_phys, m_idx_gb, b_idx_gb)
+        warped = rigid_trilinear_sample_points_3d(moving_tensor, Xc, a_idx_gb, c_idx_gb)
+        if warped is None:
+            y_phys = torch.einsum("bij,sj->bsi", R_total, Xc) + C_phys + t_total.unsqueeze(1)
+            grid_norm = warp_to_moving_norm(y_phys, shape_stage, level=level_stage)
+            grid = grid_norm.view(B, 1, 1, -1, 3)
+            warped = grid_sample_nd(moving_tensor.unsqueeze(1), grid, mode="bilinear",
+                                     padding_mode="zeros", align_corners=True,
+                                     interpolator="linear", use_analytical_gradients=True).reshape(B, -1)
         w_scaled = (warped - lo) / (hi - lo + 1e-8) * 2.0 - 1.0
         if metric == "huber":
             fixed_scaled_stage = (fixed_vals_stage - lo) / (hi - lo + 1e-8) * 2.0 - 1.0

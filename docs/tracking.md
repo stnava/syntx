@@ -1,14 +1,27 @@
 # Tracking Summary
-current phase: v6.56.0 (`R64`: Downstream 4-D Motion & Time-Series Acceleration — Fused Metal/CUDA 3-D Cubic B-Spline Sampling, `67.1M`-Voxel GPU `genericLabel` & `bSpline` `batch_apply_transforms`, Zero-Copy `ContinuousField.__init__`, Single-Pass C-Contiguous Temporal Mean/DVARS/Variance, and Zero-Disk `write_transforms=False` Motion Chains)
+current phase: v6.57.0 (`R65`: Wave-5 Fused Dual-Backend `rigid_trilinear_sample_points_3d` Metal MPS + CUDA NVRTC Kernel for Batched 4-D Rigid/PE/Gain Motion Sampling)
 next WP: downstream cohort deployment & cross-device validation
 blockers: none
-active work: none (`R64` released as `v6.56.0`, 2026-12-02)
+active work: none (`R65` released as `v6.57.0`, 2026-12-02)
 device: Apple Silicon MPS / NVIDIA CUDA NVRTC / CPU
 last updated: 2026-12-02
 
 ---
 
-## R64 (Downstream 4-D Time-Series & Motion Acceleration — Fused 3-D Cubic B-Spline GPU Kernels, `67.1M`-Voxel GPU `genericLabel`/`bSpline` Batching, Zero-Copy `ContinuousField`, Single-Pass C-Contiguous DVARS/Variance, and Zero-Disk `write_transforms=False` Chains; v6.56.0, 2026-12-02)
+## R65 (Wave-5 Fused Dual-Backend 3-D Rigid/PE/Gain Trilinear Point Sampling Kernel for Batched Motion Correction; v6.57.0, 2026-12-02)
+- **Fused Dual-Backend Metal MSL + CUDA NVRTC Rigid Trilinear Point Sampler (`src/syntx/core/kernels.py`)**:
+  - Added `rigid_sample_pts_fwd_3d` and `rigid_sample_pts_bwd_3d` (Metal MSL and CUDA NVRTC implementations) exposed via `rigid_trilinear_sample_points_3d` (exact `align_corners=True`, `padding_mode="zeros"`, optional phase-encode shear and per-frame Jacobian/gain scaling `scale_q`, plus deterministic reverse-mode gradients w.r.t. `(a_idx, c_idx)`).
+- **Batched Motion Optimization Wiring (`src/syntx/motion_batched.py`)**:
+  - Added `_compute_idx_affine` and `_fold_rigid_to_idx`, and wired `rigid_trilinear_sample_points_3d` into `_batched_rigid_register_pass_core` (`_warped_values` and `_eval_multi_poses` with `b_chunk_limit = 18_000_000` on fp32 MPS/CUDA) and `batched_group_bias_register_pass`, eliminating `grid_norm` + `grid_sample_nd` autograd intermediate allocations across multi-frame fMRI, DTI, and ASL motion passes.
+- **Measured Real-Data Idle-MPS Gains (`SOCOM-Subject-A`, `ses-01`, `antsxmm`)**:
+  - `rsfMRI::motion_correction` `42.81 -> 25.34 s` (**`1.69x`**, `-17.47 s`), `DTI::motion_correct` (`2x` AP+PA) `51.47 -> 35.70 s` (**`1.44x`**, `-15.78 s`), and `perf::motion_correction` `7.62 -> 5.31 s` (**`1.44x`**, `-2.31 s`) with `r = 1.000000` (`4,477` rsfMRI columns) and `r = 0.999985` (`2,261` DTI columns) biomarker parity.
+- **Verification**:
+  - `tests/test_cuda_mps_kernels.py::test_rigid_trilinear_sample_points_3d_cuda_mps_twin_parity`: verified bitwise repeatability (`torch.equal`) and `< 2e-5` forward/gradient parity against CPU `grid_sample_nd` on both host-compiled CUDA C++ twin and live Metal MPS under oblique direction cosines and PE shear.
+  - `python3 -m antsxqc.lint src/syntx` -> `0 finding(s)` (zero `.antsxqc-allow`); `pytest -q tests/test_cuda_mps_kernels.py tests/test_implementation_standards.py tests/test_motion*.py` -> **`171 passed, 58 skipped, 15 warnings`**.
+
+---
+
+## R64 (Downstream 4-D Time-Series & Motion Acceleration — Fused 3-D Cubic B-Spline GPU Kernels, `67.1M`-Voxel GPU `genericLabel` & `bSpline` `batch_apply_transforms`, Zero-Copy `ContinuousField`, Single-Pass C-Contiguous DVARS/Variance, and Zero-Disk `write_transforms=False` Chains; v6.56.0, 2026-12-02)
 - **Fused 3-D Cubic B-Spline Metal MPS + CUDA NVRTC Kernels (`src/syntx/core/kernels.py`, `src/syntx/transforms.py`)**:
   - Added `bspline_sample_cidx_3d` and `bspline_sample_affine_3d` (host wrappers `fused_bspline_sample_cidx_3d` and `fused_bspline_sample_affine_3d`) evaluating 64-tap order-3 cardinal B-spline weights in registers on mirror-padded `c_pad` with fused `[-0.5, N - 0.5)` domain check, `defaultvalue`, and per-volume Jacobian scaling, eliminating 8x `F.grid_sample` launches and `F.affine_grid` / 8-tap intermediate buffers across `_sample_bspline_padded_5d`, `_sample_field_itk`, `_apply_timeseries_4d`, and `resample_series` (`max_abs_err <= 2.2e-5` vs CPU 8-tap reference on both MPS and host-compiled CUDA C++ twin, including oblique direction cosines).
 - **`67.1M`-Voxel GPU `genericLabel` & `bSpline` `batch_apply_transforms` + Zero-Copy `ContinuousField.__init__` (`src/syntx/transforms.py`)**:

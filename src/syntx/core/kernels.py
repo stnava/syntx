@@ -8668,6 +8668,234 @@ kernel void bspline_sample_affine_3d(
     float val = bspline_eval_padded_msl(c_pad + long(b) * pad_stride, nx, ny, nz, cx, cy, cz);
     out_vals[out_idx] = val * sc;
 }
+
+inline float r2_trilin_zeros_msl(
+    device const float* vol,
+    int nx, int ny, int nz,
+    long plane,
+    float ix, float iy, float iz
+) {
+    if (!(ix > -1.0f && ix < float(nx) && iy > -1.0f && iy < float(ny) && iz > -1.0f && iz < float(nz))) {
+        return 0.0f;
+    }
+    int ix0 = int(floor(ix));
+    int iy0 = int(floor(iy));
+    int iz0 = int(floor(iz));
+    float fx = ix - float(ix0), wx0 = 1.0f - fx;
+    float fy = iy - float(iy0), wy0 = 1.0f - fy;
+    float fz = iz - float(iz0), wz0 = 1.0f - fz;
+
+    float acc_z = 0.0f;
+    for (int dz = 0; dz < 2; ++dz) {
+        int cz = iz0 + dz;
+        if (cz < 0 || cz >= nz) continue;
+        float wz = dz == 0 ? wz0 : fz;
+        long z_off = long(cz) * plane;
+        float acc_y = 0.0f;
+        for (int dy = 0; dy < 2; ++dy) {
+            int cy = iy0 + dy;
+            if (cy < 0 || cy >= ny) continue;
+            float wy = dy == 0 ? wy0 : fy;
+            long yz_off = z_off + long(cy) * long(nx);
+            float v0 = (ix0 >= 0 && ix0 < nx) ? vol[yz_off + ix0] : 0.0f;
+            float v1 = ((ix0 + 1) >= 0 && (ix0 + 1) < nx) ? vol[yz_off + ix0 + 1] : 0.0f;
+            acc_y += wy * (wx0 * v0 + fx * v1);
+        }
+        acc_z += wz * acc_y;
+    }
+    return acc_z;
+}
+
+inline void r2_trilin_point_grad_msl(
+    device const float* vol,
+    int nx, int ny, int nz,
+    long plane,
+    float ix, float iy, float iz,
+    int need_val,
+    thread float& out_v,
+    thread float& out_gx,
+    thread float& out_gy,
+    thread float& out_gz
+) {
+    out_v = 0.0f;
+    out_gx = 0.0f;
+    out_gy = 0.0f;
+    out_gz = 0.0f;
+    if (!(ix > -1.0f && ix < float(nx) && iy > -1.0f && iy < float(ny) && iz > -1.0f && iz < float(nz))) {
+        return;
+    }
+    int ix0 = int(floor(ix));
+    int iy0 = int(floor(iy));
+    int iz0 = int(floor(iz));
+    float fx = ix - float(ix0), wx0 = 1.0f - fx;
+    float fy = iy - float(iy0), wy0 = 1.0f - fy;
+    float fz = iz - float(iz0), wz0 = 1.0f - fz;
+
+    for (int dz = 0; dz < 2; ++dz) {
+        int cz = iz0 + dz;
+        if (cz < 0 || cz >= nz) continue;
+        float wz = dz == 0 ? wz0 : fz;
+        long z_off = long(cz) * plane;
+        for (int dy = 0; dy < 2; ++dy) {
+            int cy = iy0 + dy;
+            if (cy < 0 || cy >= ny) continue;
+            float wyz = wz * (dy == 0 ? wy0 : fy);
+            long yz_off = z_off + long(cy) * long(nx);
+            for (int dx = 0; dx < 2; ++dx) {
+                int cx = ix0 + dx;
+                if (cx < 0 || cx >= nx) continue;
+                float w = wyz * (dx == 0 ? wx0 : fx);
+                long idx = yz_off + long(cx);
+                float v_c = vol[idx];
+                if (need_val != 0) {
+                    out_v += w * v_c;
+                }
+                float gx = 0.0f;
+                if (nx > 1) {
+                    gx = (cx == 0) ? (vol[idx + 1] - v_c)
+                                   : ((cx == nx - 1) ? (v_c - vol[idx - 1])
+                                                     : 0.5f * (vol[idx + 1] - vol[idx - 1]));
+                }
+                float gy = 0.0f;
+                if (ny > 1) {
+                    gy = (cy == 0) ? (vol[idx + nx] - v_c)
+                                   : ((cy == ny - 1) ? (v_c - vol[idx - nx])
+                                                     : 0.5f * (vol[idx + nx] - vol[idx - nx]));
+                }
+                float gz = 0.0f;
+                if (nz > 1) {
+                    gz = (cz == 0) ? (vol[idx + plane] - v_c)
+                                   : ((cz == nz - 1) ? (v_c - vol[idx - plane])
+                                                     : 0.5f * (vol[idx + plane] - vol[idx - plane]));
+                }
+                out_gx += w * gx;
+                out_gy += w * gy;
+                out_gz += w * gz;
+            }
+        }
+    }
+}
+
+kernel void rigid_sample_pts_fwd_3d(
+    device const float* mov [[buffer(0)]],
+    device const float* xc [[buffer(1)]],
+    device const float* a_mat [[buffer(2)]],
+    device const float* c_vec [[buffer(3)]],
+    device const float* scale_q [[buffer(4)]],
+    device float* out_vals [[buffer(5)]],
+    constant int4& dims0 [[buffer(6)]],
+    constant int4& dims1 [[buffer(7)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    int p = int(gid.x);
+    int q = int(gid.y);
+    int n_pts = dims0.x, b_mov = dims0.y, m_poses = dims0.z, flags = dims0.w;
+    int nx = dims1.x, ny = dims1.y, nz = dims1.z;
+    int q_tot = b_mov * m_poses;
+    if (p >= n_pts || q >= q_tot) return;
+
+    int b = q / m_poses;
+    long x_off = long(p) * 3L;
+    float x0 = xc[x_off + 0], x1 = xc[x_off + 1], x2 = xc[x_off + 2];
+
+    device const float* am = a_mat + long(q) * 9L;
+    device const float* cv = c_vec + long(q) * 3L;
+    float ix = am[0] * x0 + am[1] * x1 + am[2] * x2 + cv[0];
+    float iy = am[3] * x0 + am[4] * x1 + am[5] * x2 + cv[1];
+    float iz = am[6] * x0 + am[7] * x1 + am[8] * x2 + cv[2];
+
+    long plane = long(ny) * long(nx);
+    long vol_stride = long(nz) * plane;
+    float val = r2_trilin_zeros_msl(mov + long(b) * vol_stride, nx, ny, nz, plane, ix, iy, iz);
+    if ((flags & 1) != 0) {
+        val *= scale_q[q];
+    }
+    out_vals[long(q) * long(n_pts) + long(p)] = val;
+}
+
+kernel void rigid_sample_pts_bwd_3d(
+    device const float* mov [[buffer(0)]],
+    device const float* xc [[buffer(1)]],
+    device const float* a_mat [[buffer(2)]],
+    device const float* c_vec [[buffer(3)]],
+    device const float* scale_q [[buffer(4)]],
+    device const float* grad_out [[buffer(5)]],
+    device float* out_blk [[buffer(6)]],
+    constant int4& dims0 [[buffer(7)]],
+    constant int4& dims1 [[buffer(8)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid_u [[thread_index_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_id [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup float smem[8 * 13];
+    int n_pts = dims0.x, b_mov = dims0.y, m_poses = dims0.z, n_blk = dims0.w;
+    int nx = dims1.x, ny = dims1.y, nz = dims1.z, flags = dims1.w;
+    int q_tot = b_mov * m_poses;
+    int blk = int(tgid.x);
+    int q = int(tgid.y);
+    int tid = int(tid_u);
+    if (blk >= n_blk || q >= q_tot) return;
+
+    int b = q / m_poses;
+    int has_scale = (flags & 1) != 0;
+    int need_dscale = (flags & 2) != 0;
+    float sc = has_scale ? scale_q[q] : 1.0f;
+
+    device const float* am = a_mat + long(q) * 9L;
+    device const float* cv = c_vec + long(q) * 3L;
+    float a0 = am[0], a1 = am[1], a2 = am[2], c0 = cv[0];
+    float a3 = am[3], a4 = am[4], a5 = am[5], c1 = cv[1];
+    float a6 = am[6], a7 = am[7], a8 = am[8], c2 = cv[2];
+
+    long plane = long(ny) * long(nx);
+    long vol_stride = long(nz) * plane;
+    device const float* vol = mov + long(b) * vol_stride;
+    device const float* go_row = grad_out + long(q) * long(n_pts);
+
+    float acc[13];
+    for (int k = 0; k < 13; ++k) acc[k] = 0.0f;
+
+    int stride = n_blk * 256;
+    for (int p = blk * 256 + tid; p < n_pts; p += stride) {
+        float go = go_row[p];
+        if (go == 0.0f) continue;
+        long x_off = long(p) * 3L;
+        float x0 = xc[x_off + 0], x1 = xc[x_off + 1], x2 = xc[x_off + 2];
+        float ix = a0 * x0 + a1 * x1 + a2 * x2 + c0;
+        float iy = a3 * x0 + a4 * x1 + a5 * x2 + c1;
+        float iz = a6 * x0 + a7 * x1 + a8 * x2 + c2;
+        float v_raw = 0.0f, gx = 0.0f, gy = 0.0f, gz = 0.0f;
+        r2_trilin_point_grad_msl(vol, nx, ny, nz, plane, ix, iy, iz, need_dscale, v_raw, gx, gy, gz);
+        float gs = go * sc;
+        float dix = gs * gx, diy = gs * gy, diz = gs * gz;
+        acc[0] += dix * x0; acc[1] += dix * x1; acc[2] += dix * x2;
+        acc[3] += diy * x0; acc[4] += diy * x1; acc[5] += diy * x2;
+        acc[6] += diz * x0; acc[7] += diz * x1; acc[8] += diz * x2;
+        acc[9] += dix; acc[10] += diy; acc[11] += diz;
+        if (need_dscale) {
+            acc[12] += go * v_raw;
+        }
+    }
+
+    for (int k = 0; k < 13; ++k) {
+        acc[k] = simd_sum(acc[k]);
+    }
+    if (simd_lane == 0 && simd_id < 8) {
+        for (int k = 0; k < 13; ++k) {
+            smem[simd_id * 13 + k] = acc[k];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 13) {
+        float s = 0.0f;
+        for (int sg = 0; sg < 8; ++sg) {
+            s += smem[sg * 13 + tid];
+        }
+        out_blk[(long(q) * long(n_blk) + long(blk)) * 13L + long(tid)] = s;
+    }
+}
 """
 
 _CUDA_R2_3D = r"""
@@ -9260,6 +9488,271 @@ extern "C" __global__ void bspline_sample_affine_3d(
         }
     }
 }
+
+__device__ inline float r2_trilin_zeros_cu(
+    const float* __restrict__ vol,
+    int nx, int ny, int nz,
+    long long plane,
+    float ix, float iy, float iz
+) {
+    if (!(ix > -1.0f && ix < (float)nx && iy > -1.0f && iy < (float)ny && iz > -1.0f && iz < (float)nz)) {
+        return 0.0f;
+    }
+    int ix0 = (int)floorf(ix);
+    int iy0 = (int)floorf(iy);
+    int iz0 = (int)floorf(iz);
+    float fx = ix - (float)ix0, wx0 = 1.0f - fx;
+    float fy = iy - (float)iy0, wy0 = 1.0f - fy;
+    float fz = iz - (float)iz0, wz0 = 1.0f - fz;
+
+    float acc_z = 0.0f;
+    for (int dz = 0; dz < 2; ++dz) {
+        int cz = iz0 + dz;
+        if (cz < 0 || cz >= nz) continue;
+        float wz = dz == 0 ? wz0 : fz;
+        long long z_off = (long long)cz * plane;
+        float acc_y = 0.0f;
+        for (int dy = 0; dy < 2; ++dy) {
+            int cy = iy0 + dy;
+            if (cy < 0 || cy >= ny) continue;
+            float wy = dy == 0 ? wy0 : fy;
+            long long yz_off = z_off + (long long)cy * (long long)nx;
+            float v0 = (ix0 >= 0 && ix0 < nx) ? vol[yz_off + ix0] : 0.0f;
+            float v1 = ((ix0 + 1) >= 0 && (ix0 + 1) < nx) ? vol[yz_off + ix0 + 1] : 0.0f;
+            acc_y += wy * (wx0 * v0 + fx * v1);
+        }
+        acc_z += wz * acc_y;
+    }
+    return acc_z;
+}
+
+__device__ inline void r2_trilin_point_grad_cu(
+    const float* __restrict__ vol,
+    int nx, int ny, int nz,
+    long long plane,
+    float ix, float iy, float iz,
+    int need_val,
+    float& out_v,
+    float& out_gx,
+    float& out_gy,
+    float& out_gz
+) {
+    out_v = 0.0f;
+    out_gx = 0.0f;
+    out_gy = 0.0f;
+    out_gz = 0.0f;
+    if (!(ix > -1.0f && ix < (float)nx && iy > -1.0f && iy < (float)ny && iz > -1.0f && iz < (float)nz)) {
+        return;
+    }
+    int ix0 = (int)floorf(ix);
+    int iy0 = (int)floorf(iy);
+    int iz0 = (int)floorf(iz);
+    float fx = ix - (float)ix0, wx0 = 1.0f - fx;
+    float fy = iy - (float)iy0, wy0 = 1.0f - fy;
+    float fz = iz - (float)iz0, wz0 = 1.0f - fz;
+
+    for (int dz = 0; dz < 2; ++dz) {
+        int cz = iz0 + dz;
+        if (cz < 0 || cz >= nz) continue;
+        float wz = dz == 0 ? wz0 : fz;
+        long long z_off = (long long)cz * plane;
+        for (int dy = 0; dy < 2; ++dy) {
+            int cy = iy0 + dy;
+            if (cy < 0 || cy >= ny) continue;
+            float wyz = wz * (dy == 0 ? wy0 : fy);
+            long long yz_off = z_off + (long long)cy * (long long)nx;
+            for (int dx = 0; dx < 2; ++dx) {
+                int cx = ix0 + dx;
+                if (cx < 0 || cx >= nx) continue;
+                float w = wyz * (dx == 0 ? wx0 : fx);
+                long long idx = yz_off + (long long)cx;
+                float v_c = vol[idx];
+                if (need_val != 0) {
+                    out_v += w * v_c;
+                }
+                float gx = 0.0f;
+                if (nx > 1) {
+                    gx = (cx == 0) ? (vol[idx + 1] - v_c)
+                                   : ((cx == nx - 1) ? (v_c - vol[idx - 1])
+                                                     : 0.5f * (vol[idx + 1] - vol[idx - 1]));
+                }
+                float gy = 0.0f;
+                if (ny > 1) {
+                    gy = (cy == 0) ? (vol[idx + nx] - v_c)
+                                   : ((cy == ny - 1) ? (v_c - vol[idx - nx])
+                                                     : 0.5f * (vol[idx + nx] - vol[idx - nx]));
+                }
+                float gz = 0.0f;
+                if (nz > 1) {
+                    gz = (cz == 0) ? (vol[idx + plane] - v_c)
+                                   : ((cz == nz - 1) ? (v_c - vol[idx - plane])
+                                                     : 0.5f * (vol[idx + plane] - vol[idx - plane]));
+                }
+                out_gx += w * gx;
+                out_gy += w * gy;
+                out_gz += w * gz;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void rigid_sample_pts_fwd_3d(
+    const float* __restrict__ mov,
+    const float* __restrict__ xc,
+    const float* __restrict__ a_mat,
+    const float* __restrict__ c_vec,
+    const float* __restrict__ scale_q,
+    float* __restrict__ out_vals,
+    int n_pts,
+    int b_mov,
+    int m_poses,
+    int flags,
+    int nx,
+    int ny,
+    int nz
+) {
+    int q_tot = b_mov * m_poses;
+    bool has_scale = (flags & 1) != 0;
+    long long plane = (long long)ny * (long long)nx;
+    long long vol_stride = (long long)nz * plane;
+
+    for (int q = blockIdx.y; q < q_tot; q += gridDim.y) {
+        int b = q / m_poses;
+        const float* am = a_mat + (long long)q * 9LL;
+        const float* cv = c_vec + (long long)q * 3LL;
+        float a0 = am[0], a1 = am[1], a2 = am[2], c0 = cv[0];
+        float a3 = am[3], a4 = am[4], a5 = am[5], c1 = cv[1];
+        float a6 = am[6], a7 = am[7], a8 = am[8], c2 = cv[2];
+        float sc = has_scale ? scale_q[q] : 1.0f;
+        const float* vol = mov + (long long)b * vol_stride;
+        float* out_row = out_vals + (long long)q * (long long)n_pts;
+        for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < n_pts; p += gridDim.x * blockDim.x) {
+            long long x_off = (long long)p * 3LL;
+            float x0 = xc[x_off + 0], x1 = xc[x_off + 1], x2 = xc[x_off + 2];
+            float ix = a0 * x0 + a1 * x1 + a2 * x2 + c0;
+            float iy = a3 * x0 + a4 * x1 + a5 * x2 + c1;
+            float iz = a6 * x0 + a7 * x1 + a8 * x2 + c2;
+            float val = r2_trilin_zeros_cu(vol, nx, ny, nz, plane, ix, iy, iz);
+            out_row[p] = has_scale ? (val * sc) : val;
+        }
+    }
+}
+
+extern "C" __global__ void rigid_sample_pts_bwd_3d(
+    const float* __restrict__ mov,
+    const float* __restrict__ xc,
+    const float* __restrict__ a_mat,
+    const float* __restrict__ c_vec,
+    const float* __restrict__ scale_q,
+    const float* __restrict__ grad_out,
+    float* __restrict__ out_blk,
+    int n_pts,
+    int b_mov,
+    int m_poses,
+    int n_blk,
+    int nx,
+    int ny,
+    int nz,
+    int flags
+) {
+#ifdef __CUDACC__
+    __shared__ float smem[8 * 13];
+#else
+    __shared__ float smem[256 * 13];
+#endif
+    int q_tot = b_mov * m_poses;
+    int blk = blockIdx.x;
+    int tid = threadIdx.x;
+    int bdim = blockDim.x;
+    if (blk >= n_blk || bdim > 256) return;
+
+    bool has_scale = (flags & 1) != 0;
+    int need_dscale = (flags & 2) != 0 ? 1 : 0;
+    long long plane = (long long)ny * (long long)nx;
+    long long vol_stride = (long long)nz * plane;
+
+    for (int q = blockIdx.y; q < q_tot; q += gridDim.y) {
+        int b = q / m_poses;
+        float sc = has_scale ? scale_q[q] : 1.0f;
+        const float* am = a_mat + (long long)q * 9LL;
+        const float* cv = c_vec + (long long)q * 3LL;
+        float a0 = am[0], a1 = am[1], a2 = am[2], c0 = cv[0];
+        float a3 = am[3], a4 = am[4], a5 = am[5], c1 = cv[1];
+        float a6 = am[6], a7 = am[7], a8 = am[8], c2 = cv[2];
+        const float* vol = mov + (long long)b * vol_stride;
+        const float* go_row = grad_out + (long long)q * (long long)n_pts;
+
+        float acc[13];
+        for (int k = 0; k < 13; ++k) acc[k] = 0.0f;
+
+        int stride = n_blk * bdim;
+        for (int p = blk * bdim + tid; p < n_pts; p += stride) {
+            float go = go_row[p];
+            if (go == 0.0f) continue;
+            long long x_off = (long long)p * 3LL;
+            float x0 = xc[x_off + 0], x1 = xc[x_off + 1], x2 = xc[x_off + 2];
+            float ix = a0 * x0 + a1 * x1 + a2 * x2 + c0;
+            float iy = a3 * x0 + a4 * x1 + a5 * x2 + c1;
+            float iz = a6 * x0 + a7 * x1 + a8 * x2 + c2;
+            float v_raw = 0.0f, gx = 0.0f, gy = 0.0f, gz = 0.0f;
+            r2_trilin_point_grad_cu(vol, nx, ny, nz, plane, ix, iy, iz, need_dscale, v_raw, gx, gy, gz);
+            float gs = go * sc;
+            float dix = gs * gx, diy = gs * gy, diz = gs * gz;
+            acc[0] += dix * x0; acc[1] += dix * x1; acc[2] += dix * x2;
+            acc[3] += diy * x0; acc[4] += diy * x1; acc[5] += diy * x2;
+            acc[6] += diz * x0; acc[7] += diz * x1; acc[8] += diz * x2;
+            acc[9] += dix; acc[10] += diy; acc[11] += diz;
+            if (need_dscale) {
+                acc[12] += go * v_raw;
+            }
+        }
+
+#ifdef __CUDACC__
+        int lane = tid & 31;
+        int wid = tid >> 5;
+        int n_warps = (bdim + 31) >> 5;
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            for (int k = 0; k < 13; ++k) {
+                acc[k] += __shfl_down_sync(0xffffffffu, acc[k], offset);
+            }
+        }
+        if (lane == 0 && wid < 8) {
+            for (int k = 0; k < 13; ++k) {
+                smem[wid * 13 + k] = acc[k];
+            }
+        }
+        __syncthreads();
+        if (tid < 13) {
+            float s = 0.0f;
+            for (int w = 0; w < n_warps; ++w) {
+                s += smem[w * 13 + tid];
+            }
+            out_blk[((long long)q * (long long)n_blk + (long long)blk) * 13LL + (long long)tid] = s;
+        }
+        __syncthreads();
+#else
+        float* my_smem = smem + tid * 13;
+        for (int k = 0; k < 13; ++k) my_smem[k] = acc[k];
+        __syncthreads();
+        for (int st = bdim >> 1; st > 0; st >>= 1) {
+            if (tid < st) {
+                float* other = my_smem + st * 13;
+                for (int k = 0; k < 13; ++k) {
+                    my_smem[k] += other[k];
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            float* dst = out_blk + ((long long)q * (long long)n_blk + (long long)blk) * 13LL;
+            for (int k = 0; k < 13; ++k) {
+                dst[k] = smem[k];
+            }
+        }
+        __syncthreads();
+#endif
+    }
+}
 """
 
 
@@ -9795,4 +10288,204 @@ def fused_bspline_sample_affine_3d(
             args=[cp_c, mi_c, sc_c, out, rx, ry, rz, b_sz, nx, ny, nz, flags, float(defaultvalue)],
         )
     return out
+
+
+class RigidTrilinearSamplePoints3D(torch.autograd.Function):
+    """Single-launch rigid/affine 3-D point sampling ``I_b(A_{b,m} Xc + c_{b,m}) * scale_{b,m}``
+    with deterministic SIMD/warp-shuffle analytical central-difference backward on MPS & CUDA NVRTC.
+
+    Eliminates ``(B*M, S, 3)`` coordinate buffers and 3-channel 4-D spatial gradient volumes."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        mov_4d: torch.Tensor,
+        xc: torch.Tensor,
+        a_mat: torch.Tensor,
+        c_vec: torch.Tensor,
+        scale_q: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        dev = mov_4d.device
+        b_mov, nz, ny, nx = (int(d) for d in mov_4d.shape)
+        n_pts = int(xc.shape[0])
+        m_poses = int(a_mat.shape[1])
+        q_tot = b_mov * m_poses
+        has_scale = scale_q is not None
+
+        ctx.use_mps = has_mps_shader_backend(dev)
+        ctx.dims = (n_pts, b_mov, m_poses, nx, ny, nz)
+        ctx.has_scale = has_scale
+
+        if n_pts == 0 or q_tot == 0:
+            ctx.empty = True
+            return torch.empty((b_mov, m_poses, n_pts), device=dev, dtype=torch.float32)
+
+        ctx.empty = False
+        mov_c = mov_4d if mov_4d.is_contiguous() else mov_4d.contiguous()
+        xc_c = xc if xc.is_contiguous() else xc.contiguous()
+        am_c = a_mat.detach()
+        if not am_c.is_contiguous():
+            am_c = am_c.contiguous()
+        cv_c = c_vec.detach()
+        if not cv_c.is_contiguous():
+            cv_c = cv_c.contiguous()
+        if has_scale:
+            sc_c = scale_q.detach()
+            if not sc_c.is_contiguous():
+                sc_c = sc_c.contiguous()
+        else:
+            sc_c = _cached_zero_vec3(dev)
+
+        flags = 1 if has_scale else 0
+        out = torch.empty((b_mov, m_poses, n_pts), device=dev, dtype=torch.float32)
+
+        if ctx.use_mps:
+            dims0 = _cached_int4(dev, n_pts, b_mov, m_poses, flags)
+            dims1 = _cached_int4(dev, nx, ny, nz, 0)
+            lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
+            lib.rigid_sample_pts_fwd_3d(
+                mov_c, xc_c, am_c, cv_c, sc_c, out, dims0, dims1, threads=(n_pts, q_tot, 1)
+            )
+        else:
+            fn = _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "rigid_sample_pts_fwd_3d", dev)
+            if fn is None:
+                raise RuntimeError("rigid_sample_pts_fwd_3d CUDA kernel unavailable")
+            gx = min(_ceil_div(n_pts, 256), 1_048_576)
+            gy = min(int(q_tot), 65535)
+            fn(
+                grid=(gx, gy, 1),
+                block=(256, 1, 1),
+                args=[mov_c, xc_c, am_c, cv_c, sc_c, out, n_pts, b_mov, m_poses, flags, nx, ny, nz],
+            )
+
+        if ctx.needs_input_grad[2] or ctx.needs_input_grad[3] or (has_scale and ctx.needs_input_grad[4]):
+            ctx.save_for_backward(mov_c, xc_c, am_c, cv_c, sc_c)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        need_a = bool(ctx.needs_input_grad[2])
+        need_c = bool(ctx.needs_input_grad[3])
+        need_sc = bool(ctx.has_scale and ctx.needs_input_grad[4])
+        if not (need_a or need_c or need_sc):
+            return None, None, None, None, None
+
+        n_pts, b_mov, m_poses, nx, ny, nz = ctx.dims
+        dev = grad_out.device
+        if getattr(ctx, "empty", False):
+            ga = torch.zeros((b_mov, m_poses, 3, 3), device=dev, dtype=torch.float32) if need_a else None
+            gc = torch.zeros((b_mov, m_poses, 3), device=dev, dtype=torch.float32) if need_c else None
+            gs = torch.zeros((b_mov, m_poses), device=dev, dtype=torch.float32) if need_sc else None
+            return None, None, ga, gc, gs
+
+        mov_c, xc_c, am_c, cv_c, sc_c = ctx.saved_tensors
+        go_c = grad_out.detach()
+        if not go_c.is_contiguous():
+            go_c = go_c.contiguous()
+
+        q_tot = b_mov * m_poses
+        n_blk = min(_ceil_div(n_pts, 256), 64)
+        flags = (1 if ctx.has_scale else 0) | (2 if need_sc else 0)
+        out_blk = torch.empty((q_tot, n_blk, 13), device=dev, dtype=torch.float32)
+
+        if ctx.use_mps:
+            dims0 = _cached_int4(dev, n_pts, b_mov, m_poses, n_blk)
+            dims1 = _cached_int4(dev, nx, ny, nz, flags)
+            lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
+            lib.rigid_sample_pts_bwd_3d(
+                mov_c, xc_c, am_c, cv_c, sc_c, go_c, out_blk, dims0, dims1,
+                threads=(n_blk * 256, q_tot, 1), group_size=(256, 1, 1),
+            )
+        else:
+            fn_bw = _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "rigid_sample_pts_bwd_3d", dev)
+            if fn_bw is None:
+                raise RuntimeError("rigid_sample_pts_bwd_3d CUDA kernel unavailable")
+            gy = min(int(q_tot), 65535)
+            fn_bw(
+                grid=(int(n_blk), gy, 1),
+                block=(256, 1, 1),
+                args=[mov_c, xc_c, am_c, cv_c, sc_c, go_c, out_blk, n_pts, b_mov, m_poses, n_blk, nx, ny, nz, flags],
+            )
+
+        tot = out_blk.sum(dim=1)
+        grad_a = tot[:, :9].reshape(b_mov, m_poses, 3, 3) if need_a else None
+        grad_c = tot[:, 9:12].reshape(b_mov, m_poses, 3) if need_c else None
+        grad_sc = tot[:, 12].reshape(b_mov, m_poses) if need_sc else None
+        return None, None, grad_a, grad_c, grad_sc
+
+
+def rigid_trilinear_sample_points_3d(
+    mov: torch.Tensor,
+    xc: torch.Tensor,
+    a_mat: torch.Tensor,
+    c_vec: torch.Tensor,
+    scale_q: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    """Fused 3-D rigid/affine point sampling + optional Jacobian/gain scale on MPS & CUDA NVRTC.
+
+    Computes ``trilinear_zeros(mov[b], A[b, m] @ xc[s] + c[b, m]) * scale_q[b, m]`` with analytical
+    central-difference gradients matching ``AnalyticalGridSample``, returning ``None`` when custom
+    kernels are unavailable or inputs are unsupported.
+    """
+    if mov.ndim == 5:
+        if mov.shape[1] != 1:
+            return None
+        mov_4d = mov.squeeze(1)
+    elif mov.ndim == 4:
+        mov_4d = mov
+    else:
+        return None
+
+    if (
+        xc.ndim != 2
+        or xc.shape[1] != 3
+        or mov_4d.dtype != torch.float32
+        or xc.dtype != torch.float32
+        or a_mat.dtype != torch.float32
+        or c_vec.dtype != torch.float32
+        or min(int(d) for d in mov_4d.shape[1:]) < 2
+        or (torch.is_grad_enabled() and (mov_4d.requires_grad or xc.requires_grad))
+    ):
+        return None
+
+    b_mov = int(mov_4d.shape[0])
+    if a_mat.ndim == 3:
+        if a_mat.shape != (b_mov, 3, 3) or c_vec.shape != (b_mov, 3):
+            return None
+        if scale_q is not None and (scale_q.shape != (b_mov,) or scale_q.dtype != torch.float32):
+            return None
+        squeeze_m = True
+        a_in = a_mat.unsqueeze(1)
+        c_in = c_vec.unsqueeze(1)
+        s_in = None if scale_q is None else scale_q.unsqueeze(1)
+    elif a_mat.ndim == 4:
+        m_poses = int(a_mat.shape[1])
+        if a_mat.shape != (b_mov, m_poses, 3, 3) or c_vec.shape != (b_mov, m_poses, 3):
+            return None
+        if scale_q is not None and (scale_q.shape != (b_mov, m_poses) or scale_q.dtype != torch.float32):
+            return None
+        squeeze_m = False
+        a_in = a_mat
+        c_in = c_vec
+        s_in = scale_q
+    else:
+        return None
+
+    dev = mov_4d.device
+    if not (xc.device == dev and a_in.device == dev and c_in.device == dev and (s_in is None or s_in.device == dev)):
+        return None
+    use_mps = has_mps_shader_backend(dev)
+    use_cuda = (not use_mps) and has_cuda_nvrtc_backend(dev)
+    if not (use_mps or use_cuda):
+        return None
+    if use_cuda:
+        if (
+            _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "rigid_sample_pts_fwd_3d", dev) is None
+            or _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "rigid_sample_pts_bwd_3d", dev) is None
+        ):
+            return None
+
+    out = RigidTrilinearSamplePoints3D.apply(mov_4d, xc, a_in, c_in, s_in)
+    return out.squeeze(1) if squeeze_m else out
+
 
