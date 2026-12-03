@@ -29,6 +29,7 @@ def warp_jacobian_and_energies(fixed: ants.ANTsImage, warp) -> Dict[str, float]:
     warp_img = ants.image_read(warp) if isinstance(warp, str) else warp
     dim = warp_img.dimension
     spc = warp_img.spacing
+    # intensity-mask: benchmark foreground of fixed image; no anatomical mask supplied
     mask = ants.get_mask(fixed).numpy() > 0
     if not mask.any():
         raise ValueError("warp_jacobian_and_energies: empty foreground mask of the fixed image")

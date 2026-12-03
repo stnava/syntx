@@ -298,6 +298,7 @@ def cmd_register(args: argparse.Namespace) -> int:
         bend_energy = compute_bending_energy(warp_file, fi_raw.spacing)
         jac_img = _create_jacobian_determinant_image(fi_raw, warp_file, do_log=False)
         jac_arr = jac_img.numpy()
+        # intensity-mask: registration CLI foreground of fixed image; no anatomical mask available
         mask_fg = ants.get_mask(fi_raw).numpy() > 0
         if not np.any(mask_fg):
             mask_fg = np.ones_like(jac_arr, dtype=bool)

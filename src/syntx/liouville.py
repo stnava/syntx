@@ -502,12 +502,25 @@ def liouville_determinant(result: Dict[str, Any], fixed, method: Optional[str] =
     return (img, details) if return_details else img
 
 
-def determinant_summary(det_img, fixed=None) -> Dict[str, float]:
-    """min / max / mean / std / folding % (det <= 0) of a determinant image, restricted to the
-    fixed image's foreground mask when ``fixed`` is given."""
+def determinant_summary(det_img, fixed=None, *, mask=None) -> Dict[str, float]:
+    """min / max / mean / std / folding % (det <= 0) of a determinant image.
+
+    The statistics are restricted to ``mask > 0`` when an explicit ``mask`` (ANTsImage or array
+    on the grid of ``det_img``) is given. Otherwise, when ``fixed`` is given, they are restricted
+    to the fixed image's intensity foreground (``ants.get_mask``, a whole-image-mean threshold
+    that drops dark tissue); with neither, the whole image is used. Callers that have an
+    anatomical mask should pass it as ``mask``.
+    """
     import ants
     d = det_img.numpy()
-    if fixed is not None:
+    if mask is not None:
+        m = np.asarray(mask.numpy() if hasattr(mask, "numpy") else mask) > 0
+        if m.shape != d.shape:
+            raise ValueError(f"mask shape {m.shape} does not match det_img shape {d.shape}")
+        if m.any():
+            d = d[m]
+    elif fixed is not None:
+        # intensity-mask: default when the caller passes no anatomical mask
         m = ants.get_mask(fixed).numpy() > 0
         if m.any():
             d = d[m]

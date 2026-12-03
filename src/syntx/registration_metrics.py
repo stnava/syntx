@@ -319,6 +319,8 @@ def evaluate_registration_qc(
     generate_html: bool = False,
     html_output_path: Optional[str] = None,
     reference: Optional[Any] = None,
+    *,
+    mask: Optional[Any] = None,
 ) -> RegistrationQCReport:
     """
     Evaluates topological integrity, smoothness energy, inverse consistency,
@@ -337,6 +339,9 @@ def evaluate_registration_qc(
         Ground-truth segmentation labels in fixed space.
     moving_labels : ants.ANTsImage, optional
         Ground-truth segmentation labels in moving space.
+    mask : ants.ANTsImage or array, optional
+        Explicit anatomical mask (fixed grid) for the Jacobian folding / min summaries; default is
+        the fixed image's intensity foreground.
     generate_html : bool, default False
         Whether to generate an HTML visual diagnostic summary report.
     html_output_path : str, optional
@@ -387,14 +392,14 @@ def evaluate_registration_qc(
         else:
             det_jacobian_image = det_res
             jac_measure = 'liouville'
-        jac_metrics = determinant_summary(det_jacobian_image, fixed)
+        jac_metrics = determinant_summary(det_jacobian_image, fixed, mask=mask)
         jac_metrics['measure'] = jac_measure
     except Exception:
         jac_metrics = None
 
     if jac_metrics is None:
         try:
-            flow_jac = flow_jacobian_metrics(fixed, registration_result)
+            flow_jac = flow_jacobian_metrics(fixed, registration_result, mask=mask)
             if flow_jac is not None and 'folding_pct' in flow_jac and 'min' in flow_jac:
                 jac_metrics = flow_jac
                 jac_measure = flow_jac.get('measure', 'liouville')
@@ -403,7 +408,7 @@ def evaluate_registration_qc(
 
     if jac_metrics is None and primary_fwd_warp is not None:
         try:
-            jac_metrics = compute_jacobian_metrics(fixed, primary_fwd_warp)
+            jac_metrics = compute_jacobian_metrics(fixed, primary_fwd_warp, mask=mask)
             jac_measure = 'finite_difference'
         except Exception:
             jac_metrics = {'min': float('nan'), 'max': float('nan'), 'mean': float('nan'), 'folding_pct': float('nan')}

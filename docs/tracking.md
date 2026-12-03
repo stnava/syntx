@@ -1,10 +1,17 @@
 # Tracking Summary
-current phase: v6.60.0 (`syntx.oscillation`: physiological oscillation estimators on device -- slice-sorted driver waveforms, analytic/fused phases, batched harmonic GLM, sLFO lag mapping, calibrated lag-search nulls; `VoxelSeries`)
+- 2026-12-03 (v6.61.0, also): `determinant_summary(det, fixed=None, *, mask=None)`, `compute_jacobian_metrics(..., *, mask=None)`, `flow_jacobian_metrics(..., *, mask=None)`, `evaluate_registration_qc(..., *, mask=None)`: explicit anatomical masks for Jacobian/folding summaries (default unchanged: fixed-image intensity foreground via `ants.get_mask`, which drops dark tissue). Test `tests/test_determinant_summary_mask.py`. All remaining `get_mask` / binary-Otsu sites annotated for antsxqc lint R4-intensity-mask (axis inference before any mask, registration/benchmark foreground, display). Pin antsxqc>=0.9.0.
+current phase: v6.61.0 (`syntx.oscillation` batched per-slice GLM: fixed-shape slice chunks, one design/projection transfer per fit)
 next WP: cohort deployment of syntx.oscillation via antsxfunctional (blast cohorts; see antsxfunctional docs/physiology_from_bold.md)
 blockers: none
-active work: none (v6.60.0 released 2026-12-02)
+active work: none (v6.61.0 released 2026-12-03)
 device: Apple Silicon MPS / NVIDIA CUDA NVRTC / CPU
-last updated: 2026-12-02
+last updated: 2026-12-03
+
+## R69 (`syntx.oscillation` cold-start: batched per-slice GLM; v6.61.0, 2026-12-03)
+- `harmonic_glm._fit_columns` / `_score_table_columns` run as batched products over fixed-size chunks of padded slice voxel groups (`VoxelSeries.padded_groups`, `SLICE_CHUNK = 24`); per-slice designs and projections cross to the device once per fit (was ~3000 small transfers and one MPS kernel compile per distinct slice shape). SOCOM 104x104x72x750, physio stage cold/warm: per-slice loop 9.3/3.9 s; chunk 8 5.4/4.4, 16 5.3/4.5, **24 4.4/4.1**, 72 4.5/4.2. In `run_rsfmri` (fresh process per session, as antsxmm runs it) physio 10.2 -> 5.3 s. Parity vs v6.60.0 on the same input: amplitude max rel diff 1.3e-6, partial R^2 4e-7, all wide columns identical.
+- Verification: `tests/test_oscillation.py` 17 passed; device guard: only the pre-existing `pyramid.py` cpu_literal (main since v6.59.0).
+
+---
 
 ## R68 (`syntx.oscillation` physiological oscillation estimators; v6.60.0, 2026-12-02)
 - **New subpackage `src/syntx/oscillation/`** (physiological oscillation estimators shared by antsxfunctional and antsxslowflow; ideas, not code, from rapidtide/happy and WHOCARES): `timing`, `sampling` (alias bookkeeping, slice-sorted driver waveform at `n_steps/TR`), `phase` (analytic phase, multi-pass `estimate_driver`), `harmonic_glm` (design in `2*pi*f*t` or driver phase; noise-floor amplitude, phase, rise fraction, F/p/z, partial R^2; `harmonic_score_table`/`select_from_score_table`/`select_harmonic_count`), `lag` (xcorr lag map with slice-offset correction, aligned-PCA refinement, despeckle, derivative-ratio delay, lagged regression), `null` (lag-search null; `spectral` surrogates default), `stats` (helpers moved from antsxslowflow), `voxels` (device-resident `VoxelSeries`).

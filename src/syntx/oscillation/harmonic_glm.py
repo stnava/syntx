@@ -101,6 +101,42 @@ def harmonic_design(
                           pair_columns=[(2 * i, 2 * i + 1) for i in range(len(ords))], orders=ords)
 
 
+SLICE_CHUNK = 24  # slices per batched product: fixed shapes (one MPS kernel compile), bounded memory; SOCOM 104x104x72x750 physio cold/warm: per-slice loop 9.3/3.9 s, chunk 8 5.4/4.4, 16 5.3/4.5, 24 4.4/4.1, 72 4.5/4.2
+
+
+def _slice_batches(vs: VoxelSeries, Y: torch.Tensor, designs: np.ndarray, q: int):
+    """Yield per-chunk tensors for batched per-slice OLS.
+
+    ``designs`` (S, T, p) float64 are the per-slice design matrices in ``vs.padded_groups()`` order. Projections
+    ``M = (X'X)^+ X'`` of the full and reduced (columns q:) designs are formed on the host in one stacked call and
+    moved to the device once. Each chunk of ``SLICE_CHUNK`` slices (the last padded with repeats of a real slice whose
+    columns are masked out) yields (sl, Yg, X, M, Xr, Mr, inv_diag01, gidx, valid) with Yg (C, T, G)."""
+    zs, gidx, valid = vs.padded_groups()
+    dev = vs.device
+    f32 = torch.float32
+    S, T, p = designs.shape
+    inv = np.linalg.pinv(np.einsum("stp,stq->spq", designs, designs))
+    M = inv @ designs.transpose(0, 2, 1)
+    Xr = designs[:, :, q:]
+    Mr = np.linalg.pinv(np.einsum("stp,stq->spq", Xr, Xr)) @ Xr.transpose(0, 2, 1)
+    to = lambda a: torch.as_tensor(np.ascontiguousarray(a), dtype=f32, device=dev)  # noqa: E731
+    Xd, Md, Xrd, Mrd = to(designs), to(M), to(Xr), to(Mr)
+    floor = torch.as_tensor(inv[:, 0, 0] + inv[:, 1, 1], dtype=f32, device=dev) if q else None
+    Yext = torch.cat([Y, torch.zeros((T, 1), dtype=Y.dtype, device=dev)], dim=1)
+    for c0 in range(0, S, SLICE_CHUNK):
+        sl = list(range(c0, min(S, c0 + SLICE_CHUNK)))
+        pad = SLICE_CHUNK - len(sl)
+        sl_full = sl + [sl[-1]] * pad
+        idx = torch.as_tensor(sl_full, device=dev)
+        g = gidx.index_select(0, idx)
+        v = valid.index_select(0, idx).clone()
+        if pad:
+            v[len(sl):] = False
+        Yg = Yext.index_select(1, g.reshape(-1)).reshape(T, SLICE_CHUNK, -1).permute(1, 0, 2)
+        yield (idx, Yg, Xd.index_select(0, idx), Md.index_select(0, idx), Xrd.index_select(0, idx),
+               Mrd.index_select(0, idx), None if floor is None else floor.index_select(0, idx), g, v)
+
+
 def _fit_columns(
     vs: VoxelSeries,
     theta: np.ndarray,
@@ -114,8 +150,8 @@ def _fit_columns(
 ) -> dict:
     """Batched OLS of every voxel column against its slice's design, on ``vs.device`` (float32).
 
-    Per slice the projections ``M = (X'X)^+ X'`` of the full and reduced designs are formed once (p x T, float64 on the
-    host) and applied to all voxels of that slice as one matrix product; residuals stay on the device."""
+    Slices are processed in fixed-size chunks of padded voxel groups (``_slice_batches``): every product has one shape
+    regardless of how many voxels a slice holds, and the per-slice projections cross to the device once per fit."""
     Y = vs.Y if frames is None else vs.Y[frames]
     Y = Y - Y.mean(dim=0, keepdim=True)
     n_t, n_v = int(Y.shape[0]), int(Y.shape[1])
@@ -125,58 +161,52 @@ def _fit_columns(
                                         .reshape(theta.shape[1], -1)[frames])
     q = 2 * len(ords)
     dev = vs.device
-    f32 = torch.float32
+    zs, _, _ = vs.padded_groups()
+    designs = np.stack([harmonic_design(th[z], orders=ords, drift_order=drift_order, nuisance=nu).X for z in zs])
+    p = designs.shape[2]
+    dof = n_t - p
+    if dof <= 0:
+        raise ValueError(f"{n_t} frames cannot support {p} columns")
+    keys = ("amp", "amp_r", "tot", "phs", "F", "pr2", "lag1", "sig")
+    out = {k: torch.full((n_v + 1,), float("nan"), dtype=torch.float32, device=dev) for k in keys}
+    coefs = torch.zeros((q, n_v + 1), dtype=torch.float32, device=dev)
+    fit_m = torch.zeros((n_t, n_v + 1), dtype=torch.float32, device=dev) if fitted else None
 
-    def z():
-        return torch.full((n_v,), float("nan"), dtype=f32, device=dev)
+    def put(key, vals, g, v):
+        tgt = torch.where(v, g, torch.full_like(g, n_v)).reshape(-1)  # padding writes go to the spare column
+        out[key][tgt] = vals.reshape(-1)
 
-    out = {k: z() for k in ("amp", "amp_r", "tot", "phs", "F", "pr2", "lag1", "sig")}
-    coefs = torch.zeros((q, n_v), dtype=f32, device=dev)
-    fit_m = torch.zeros((n_t, n_v), dtype=f32, device=dev) if fitted else None
-    dof = None
-    for zsl, idx in vs.slice_groups().items():
-        X = harmonic_design(th[zsl], orders=ords, drift_order=drift_order, nuisance=nu).X
-        p = X.shape[1]
-        dof = n_t - p
-        if dof <= 0:
-            raise ValueError(f"{n_t} frames cannot support {p} columns")
-        inv = np.linalg.pinv(X.T @ X)
-        Xr = X[:, q:]
-        Md = torch.as_tensor(inv @ X.T, dtype=f32, device=dev)
-        Mrd = torch.as_tensor(np.linalg.pinv(Xr.T @ Xr) @ Xr.T, dtype=f32, device=dev)
-        Xd = torch.as_tensor(X, dtype=f32, device=dev)
-        Xrd = torch.as_tensor(Xr, dtype=f32, device=dev)
-        Yz = Y.index_select(1, idx)
-        B = Md @ Yz
-        R = Yz - Xd @ B
-        rss = (R * R).sum(dim=0)
-        Rr = Yz - Xrd @ (Mrd @ Yz)
-        rss_r = (Rr * Rr).sum(dim=0)
-        s2 = rss / dof
-        a1, b1 = B[0], B[1]
-        out["pr2"][idx] = torch.where(rss_r > 0, (rss_r - rss) / torch.where(rss_r > 0, rss_r, torch.ones_like(rss_r)),
-                                      torch.zeros_like(rss_r))
+    def safe_div(a, b):
+        return torch.where(b > 0, a / torch.where(b > 0, b, torch.ones_like(b)), torch.zeros_like(a))
+
+    for _, Yg, X, M, Xr, Mr, floor, g, v in _slice_batches(vs, Y, designs, q):
+        B = M @ Yg                                   # (C, p, G)
+        R = Yg - X @ B
+        rss = (R * R).sum(dim=1)                     # (C, G)
+        Rr = Yg - Xr @ (Mr @ Yg)
+        rss_r = (Rr * Rr).sum(dim=1)
+        put("pr2", safe_div(rss_r - rss, rss_r), g, v)
         if minimal:
             continue
-        out["amp"][idx] = torch.sqrt(a1 * a1 + b1 * b1)
-        floor = s2 * float(inv[0, 0] + inv[1, 1])
-        out["amp_r"][idx] = torch.sqrt(torch.clamp(a1 * a1 + b1 * b1 - floor, min=0.0))
-        out["tot"][idx] = torch.sqrt((B[:q] ** 2).sum(dim=0))
-        out["phs"][idx] = torch.atan2(a1, b1)
-        out["F"][idx] = torch.where(s2 > 0, (rss_r - rss) / q / torch.where(s2 > 0, s2, torch.ones_like(s2)),
-                                    torch.zeros_like(s2))
-        lead = R[:-1] - R[:-1].mean(dim=0, keepdim=True)
-        lagd = R[1:] - R[1:].mean(dim=0, keepdim=True)
-        den = torch.sqrt((lead * lead).sum(dim=0) * (lagd * lagd).sum(dim=0))
-        out["lag1"][idx] = torch.where(den > 0, (lead * lagd).sum(dim=0) / torch.where(den > 0, den, torch.ones_like(den)),
-                                       torch.zeros_like(den))
-        out["sig"][idx] = torch.sqrt(s2)
-        coefs[:, idx] = B[:q]
+        s2 = rss / dof
+        a1, b1 = B[:, 0, :], B[:, 1, :]
+        put("amp", torch.sqrt(a1 * a1 + b1 * b1), g, v)
+        put("amp_r", torch.sqrt(torch.clamp(a1 * a1 + b1 * b1 - s2 * floor[:, None], min=0.0)), g, v)
+        put("tot", torch.sqrt((B[:, :q, :] ** 2).sum(dim=1)), g, v)
+        put("phs", torch.atan2(a1, b1), g, v)
+        put("F", safe_div((rss_r - rss) / q, s2), g, v)
+        lead = R[:, :-1, :] - R[:, :-1, :].mean(dim=1, keepdim=True)
+        lagd = R[:, 1:, :] - R[:, 1:, :].mean(dim=1, keepdim=True)
+        den = torch.sqrt((lead * lead).sum(dim=1) * (lagd * lagd).sum(dim=1))
+        put("lag1", safe_div((lead * lagd).sum(dim=1), den), g, v)
+        put("sig", torch.sqrt(s2), g, v)
+        tgt = torch.where(v, g, torch.full_like(g, n_v)).reshape(-1)
+        coefs[:, tgt] = B[:, :q, :].permute(1, 0, 2).reshape(q, -1)
         if fit_m is not None:
-            fit_m[:, idx] = Xd[:, :q] @ B[:q]
-    res = {k: v.detach().cpu().numpy().astype(np.float64) for k, v in out.items()}
-    res["coefs"] = coefs
-    res["fitted"] = fit_m
+            fit_m[:, tgt] = (X[:, :, :q] @ B[:, :q, :]).permute(1, 0, 2).reshape(n_t, -1)
+    res = {k: v[:n_v].detach().cpu().numpy().astype(np.float64) for k, v in out.items()}
+    res["coefs"] = coefs[:, :n_v]
+    res["fitted"] = None if fit_m is None else fit_m[:, :n_v]
     res["dof"] = dof
     return res
 
@@ -259,26 +289,25 @@ def partial_r2_columns(vs: VoxelSeries, theta: np.ndarray, ords: list[int], drif
 
 def _score_table_columns(vs: VoxelSeries, theta: np.ndarray, candidates, method: str, drift_order: int,
                          sel: np.ndarray | None) -> np.ndarray:
-    """Per-column AIC/BIC for each candidate order set (torch). Columns in slice-major order of ``sel``."""
+    """Per-column AIC/BIC for each candidate order set (batched per-slice OLS on the device). Columns are the
+    selected voxels in slice-major order."""
     n_t = vs.n_t
     dev = vs.device
+    zs, gidx, valid = vs.padded_groups()
+    keep = valid if sel is None else (valid & torch.as_tensor(np.append(sel, False), device=dev)[gidx])
+    order = torch.argsort(torch.where(keep, gidx, torch.full_like(gidx, vs.n_vox + 1)).reshape(-1), stable=True)
+    n_keep = int(keep.sum())
+    Y = vs.Y - vs.Y.mean(dim=0, keepdim=True)
     rows = []
-    groups = vs.slice_groups()
-    keep = None if sel is None else torch.as_tensor(sel, device=dev)
     for ords in candidates:
-        per = []
-        for zsl, idx in groups.items():
-            if keep is not None:
-                idx = idx[keep[idx]]
-            if idx.numel() == 0:
-                continue
-            X = harmonic_design(theta[zsl], orders=list(ords), drift_order=drift_order).X
-            M = torch.as_tensor(np.linalg.pinv(X.T @ X) @ X.T, dtype=torch.float32, device=dev)
-            Yz = vs.Y.index_select(1, idx)
-            R = Yz - torch.as_tensor(X, dtype=torch.float32, device=dev) @ (M @ Yz)
-            rss = (R * R).sum(dim=0).double().cpu().numpy()
-            per.append(information_score(rss=rss, n_timepoints=n_t, n_params=X.shape[1], method=method))
-        rows.append(np.concatenate(per) if per else np.empty(0))
+        designs = np.stack([harmonic_design(theta[z], orders=list(ords), drift_order=drift_order).X for z in zs])
+        rss_all = torch.full((len(zs), gidx.shape[1]), float("nan"), dtype=torch.float32, device=dev)
+        for idx, Yg, X, M, _, _, _, _, _ in _slice_batches(vs, Y, designs, 2 * len(ords)):
+            R = Yg - X @ (M @ Yg)
+            rss_all[idx[: len(set(idx.tolist()))]] = (R * R).sum(dim=1)[: len(set(idx.tolist()))]
+        rss = rss_all.reshape(-1)[order][:n_keep].double().cpu().numpy()
+        rows.append(information_score(rss=rss, n_timepoints=n_t, n_params=designs.shape[2], method=method)
+                    if n_keep else np.empty(0))
     return np.stack(rows)
 
 

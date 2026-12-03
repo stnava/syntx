@@ -86,6 +86,7 @@ def _array4d(image: Any) -> np.ndarray:
 def _head_mask(mean3: np.ndarray) -> np.ndarray:
     import ants
 
+    # intensity-mask: axis inference on raw series before any brain mask; ghost scores need background
     m = ants.get_mask(ants.from_numpy(np.ascontiguousarray(mean3, dtype=np.float32)))
     return ants.iMath(m, "MD", 2).numpy() > 0
 

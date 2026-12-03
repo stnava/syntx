@@ -85,6 +85,7 @@ def _inverse_error_stats(err: Dict[str, Any], fixed) -> Dict[str, float]:
         e = np.transpose(e, tuple(range(e.ndim))[::-1])
     out.update(mean=float(e.mean()), p95=float(np.percentile(e, 95)), max=float(e.max()))
     if e.shape == tuple(fixed.shape):
+        # intensity-mask: benchmark foreground of fixed image; no anatomical mask supplied
         interior = ants.iMath(ants.get_mask(fixed), "ME", 5).numpy() > 0
         if interior.any():
             out.update(interior_mean=float(e[interior].mean()),

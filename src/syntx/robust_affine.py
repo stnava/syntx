@@ -3910,11 +3910,13 @@ def robust_cross_modal_rigid(
             mask_binary = ants.threshold_image(moving_mask, 0.5, 1.5)
             moving_fgd = moving * mask_binary
         else:
+            # intensity-mask: moving foreground fallback for coarse init when no mask given
             moving_fgd = moving * ants.threshold_image(moving, "Otsu", 1)
 
         if fixed_mask is not None:
             fixed_fgd = fixed * ants.threshold_image(fixed_mask, 0.5, 1.5)
         else:
+            # intensity-mask: fixed largest-component Otsu fallback for coarse init when no mask given
             fixed_fgd_mask = ants.threshold_image(fixed, "Otsu", 1).iMath("GetLargestComponent")
             fixed_fgd = fixed * fixed_fgd_mask
 

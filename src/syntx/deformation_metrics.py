@@ -228,26 +228,27 @@ def compute_bending_energy(warp, spacing=None) -> float:
     return total_bnd
 
 
-def flow_jacobian_metrics(fixed_image, registration_result):
+def flow_jacobian_metrics(fixed_image, registration_result, *, mask=None):
     """Folding statistics from ``syntx.liouville_determinant`` (the per-method determinant of the
     deformable map: flow product for tvf / syngs, half fields for syn, full field for greedy),
-    restricted to the fixed image's foreground, with ``'measure'``; None if it cannot be computed.
+    restricted to ``mask`` when given, else to the fixed image's intensity foreground, with ``'measure'``; None if it cannot be computed.
     """
     from .liouville import liouville_determinant, determinant_summary
     try:
         img, det = liouville_determinant(registration_result, fixed_image, return_details=True)
     except (ValueError, NotImplementedError, AttributeError, KeyError, StopIteration):
         return None
-    out = determinant_summary(img, fixed_image)
+    out = determinant_summary(img, fixed_image, mask=mask)
     out["measure"] = det["measure"]
     return out
 
 
-def compute_jacobian_metrics(fixed_image, warp) -> dict:
+def compute_jacobian_metrics(fixed_image, warp, *, mask=None) -> dict:
     """
     Finite-difference Jacobian-determinant statistics of an exported displacement field
     (``ants.create_jacobian_determinant_image``), inside the fixed image's foreground mask
-    (``ants.get_mask``; the whole image if the mask is empty).
+    (``ants.get_mask``; the whole image if the mask is empty), or inside ``mask`` (ANTsImage or
+    array on the same grid, ``> 0``) when given.
 
     For folding, prefer ``flow_jacobian_metrics`` / ``syntx.liouville_determinant``: the
     finite difference reports det <= 0 where a valid map varies sharply within a voxel.
@@ -258,6 +259,8 @@ def compute_jacobian_metrics(fixed_image, warp) -> dict:
         The fixed target image used for geometry and foreground masking.
     warp : ants.ANTsImage or str
         The displacement field.
+    mask : ants.ANTsImage or array, optional
+        Explicit anatomical mask; overrides the intensity foreground.
 
     Returns
     -------
@@ -271,7 +274,13 @@ def compute_jacobian_metrics(fixed_image, warp) -> dict:
     jac_arr = jac_ants.numpy()
     
     # Restrict to foreground mask
-    valid_mask = ants.get_mask(fixed_image).numpy() > 0
+    if mask is not None:
+        valid_mask = np.asarray(mask.numpy() if hasattr(mask, "numpy") else mask) > 0
+        if valid_mask.shape != jac_arr.shape:
+            raise ValueError(f"mask shape {valid_mask.shape} does not match Jacobian shape {jac_arr.shape}")
+    else:
+        # intensity-mask: default when the caller passes no anatomical mask
+        valid_mask = ants.get_mask(fixed_image).numpy() > 0
     if not np.any(valid_mask):
         valid_mask = np.ones_like(jac_arr, dtype=bool)
         

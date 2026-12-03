@@ -34,6 +34,7 @@ class VoxelSeries:
     _groups: dict | None = field(default=None, repr=False)
     _norm: tuple | None = field(default=None, repr=False)
     _ref3: Any = field(default=None, repr=False)
+    _padded: tuple | None = field(default=None, repr=False)
 
     @property
     def n_t(self) -> int:
@@ -62,10 +63,24 @@ class VoxelSeries:
                             for i, z in enumerate(zs)}
         return self._groups
 
+    def padded_groups(self) -> tuple[list[int], torch.Tensor, torch.Tensor]:
+        """(slice indices, (S, G) voxel-column index padded with ``n_vox``, (S, G) validity mask): every slice's
+        voxels in one fixed-width row, so per-slice algebra runs as batched matrix products with one shape (on MPS
+        each new shape compiles a kernel; the per-slice loop cost ~5 s of cold-start per session)."""
+        if self._padded is None:
+            groups = self.slice_groups()
+            zs = sorted(groups)
+            g = max(int(groups[z].numel()) for z in zs)
+            gidx = torch.full((len(zs), g), self.n_vox, dtype=torch.long, device=self.device)
+            for i, z in enumerate(zs):
+                gidx[i, : groups[z].numel()] = groups[z]
+            self._padded = (zs, gidx, gidx < self.n_vox)
+        return self._padded
+
     def with_Y(self, Y: torch.Tensor) -> "VoxelSeries":
         """Same voxels and geometry, new (T', V) data (re-centred); caches cleared."""
         Yc = Y - Y.mean(dim=0, keepdim=True)
-        return dataclasses.replace(self, Y=Yc, _norm=None, _groups=self._groups)
+        return dataclasses.replace(self, Y=Yc, _norm=None, _groups=self._groups, _padded=self._padded)
 
     def subset(self, sel: Any) -> "VoxelSeries":
         """The same series restricted to a subset of voxels: a (V,) boolean selector or a 3-D mask/image."""
@@ -74,7 +89,7 @@ class VoxelSeries:
         idx = np.flatnonzero(keep)
         Y = self.Y.index_select(1, torch.as_tensor(idx, device=self.device))
         return dataclasses.replace(self, Y=Y, mean=self.mean[idx], nz=tuple(a[idx] for a in self.nz), _groups=None,
-                                   _norm=None)
+                                   _norm=None, _padded=None)
 
     def columns(self, sel3d: Any) -> np.ndarray:
         """Boolean selector over voxel columns from a 3-D mask/image in the original layout."""

@@ -25,7 +25,7 @@ ALLOWED_DATA_EXCEPTIONS: dict[str, str] = {
 }
 
 ALLOWED_REGISTRATION_EXCEPTIONS: dict[str, str] = {
-    "benchmark/evaluate.py:583": (
+    "benchmark/evaluate.py:584": (
         "Affine benchmark baseline runner measuring external ANTs C++ affine against syntx"
     ),
     "benchmark/high_level.py:373": (
@@ -43,7 +43,7 @@ ALLOWED_REGISTRATION_EXCEPTIONS: dict[str, str] = {
     "template.py:663": (
         "Template builder C++ fallback backend when explicitly requested via backend='ants'"
     ),
-    "viz/reports.py:2732": (
+    "viz/reports.py:2734": (
         "Prose / code snippet inside HTML report template string describing ANTs baseline"
     ),
 }

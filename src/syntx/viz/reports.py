@@ -596,6 +596,7 @@ def create_registration_report(
         if isinstance(fixed, ants.ANTsImage):
             detJ = _align_to_reference_grid(detJ, fixed, interp_type="linear")
         detJ_arr = detJ.numpy()
+        # intensity-mask: display foreground only
         mask_eval = ants.get_mask(fixed).numpy() > 0 if meta_fixed["is_ants"] else (detJ_arr != 0)
         if not np.any(mask_eval):
             mask_eval = np.ones_like(detJ_arr, dtype=bool)
@@ -695,6 +696,7 @@ def create_registration_report(
 
         # Interior error calculation (eroded mask by 5 voxels to avoid border truncation artifacts)
         if isinstance(fixed, ants.ANTsImage):
+            # intensity-mask: display foreground only
             base_mask = ants.get_mask(fixed)
             interior_mask = ants.iMath(base_mask, "ME", 5).numpy() > 0
             if np.any(interior_mask):

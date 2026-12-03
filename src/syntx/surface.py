@@ -68,6 +68,7 @@ def compute_surface_classes(
         header of ``image``.
     """
     if mask is None:
+        # intensity-mask: default when caller passes no mask
         mask = ants.get_mask(image)
 
     # Extract 8-class Weingarten characterization

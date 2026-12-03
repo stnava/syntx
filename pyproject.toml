@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "syntx"
-version = "6.60.0"
+version = "6.61.0"
 description = "Symmetric diffeomorphic and affine image registration methods in PyTorch and JAX"
 
 readme = "README.md"
@@ -23,7 +23,7 @@ dependencies = [
     "jax>=0.4",            # JAX array and JIT engine
     "jaxlib>=0.4",         # JAX runtime library
     "pandas>=2.0",         # Tabular metrics and overlap tables
-    "antsxqc>=0.4.0",      # Single judge for registration and modality QC; 0.4.0: FD censoring catalog keys
+    "antsxqc>=0.9.0",      # 0.9.0: lint R4-intensity-mask; Single judge for registration and modality QC; 0.4.0: FD censoring catalog keys
 ]
 
 [project.scripts]
