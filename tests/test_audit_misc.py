@@ -303,6 +303,7 @@ def test_diagnose_tier2_error_is_reported_not_swallowed(monkeypatch, tmp_path):
     import syntx.diagnose as dg
     import syntx.classifier as cl
     monkeypatch.setattr(dg.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(dg.os.path, "getmtime", lambda p: 0.0)  # classifier cache key (v6.45.1) reads the file mtime
     monkeypatch.setattr(dg.torch, "load", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("corrupt")))
     import ants
     vol = ants.from_numpy(np.random.default_rng(0).random((48, 48, 48)).astype(np.float32) * 100,

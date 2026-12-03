@@ -1,10 +1,20 @@
 # Tracking Summary
-current phase: v6.59.0 (`R67`: Wave-8 Analytical Trilinear Rigid MI Autograd `RigidSampleMattesMIFunction` with `exact_trilinear_grad=True`, Vectorized `acquisition_axes` & `curves/batched`, Batched `cap_series_zyx`, and 2,048-Entry LRU Cache Upgrades)
-next WP: downstream ANTsTorch/ANTsXMM Wave-8 deployment & cohort scaling
+current phase: v6.60.0 (`syntx.oscillation`: physiological oscillation estimators on device -- slice-sorted driver waveforms, analytic/fused phases, batched harmonic GLM, sLFO lag mapping, calibrated lag-search nulls; `VoxelSeries`)
+next WP: cohort deployment of syntx.oscillation via antsxfunctional (blast cohorts; see antsxfunctional docs/physiology_from_bold.md)
 blockers: none
-active work: none (`R67` released as `v6.59.0`, 2026-12-02)
+active work: none (v6.60.0 released 2026-12-02)
 device: Apple Silicon MPS / NVIDIA CUDA NVRTC / CPU
 last updated: 2026-12-02
+
+## R68 (`syntx.oscillation` physiological oscillation estimators; v6.60.0, 2026-12-02)
+- **New subpackage `src/syntx/oscillation/`** (physiological oscillation estimators shared by antsxfunctional and antsxslowflow; ideas, not code, from rapidtide/happy and WHOCARES): `timing`, `sampling` (alias bookkeeping, slice-sorted driver waveform at `n_steps/TR`), `phase` (analytic phase, multi-pass `estimate_driver`), `harmonic_glm` (design in `2*pi*f*t` or driver phase; noise-floor amplitude, phase, rise fraction, F/p/z, partial R^2; `harmonic_score_table`/`select_from_score_table`/`select_harmonic_count`), `lag` (xcorr lag map with slice-offset correction, aligned-PCA refinement, despeckle, derivative-ratio delay, lagged regression), `null` (lag-search null; `spectral` surrogates default), `stats` (helpers moved from antsxslowflow), `voxels` (device-resident `VoxelSeries`).
+- **Null calibration**: band-limited noise, nominal 5 %: FPR 0.029 `spectral`, 0.0005 exact-magnitude phase randomization, 0.50 shuffle (tested).
+- **Performance**: masked (T, V) float32 matrix extracted once onto the `syntx.device`-resolved device; batched per-slice OLS (torch); waveform = weighted column means of cached detrended/SD-scaled series; xcorr = one matmul against a (T, L) shifted-regressor matrix (= FFT form, tested); refinement via T x T Gram `eigh`; banded-matrix in-mask Gaussian smoothing; despeckle median on CPU. SOCOM sub-Blast-01 (104x104x72x750, 194k voxels, n=3): antsxfunctional physio 57.5 -> 4.8 s (MPS) / 10.6 s (CPU); sLFO 52.8 -> 2.5 s (MPS) / 3.9 s (CPU); outputs identical across devices. MPS pitfalls measured: separable 3-D conv smoothing 4.75 s vs 0.5 s as banded matmuls; 27-element median 1.2 s MPS vs 0.03 s CPU.
+- **Pre-existing failures on main (v6.59.0), reproduced identically on a clean v6.59.0 worktree, NOT addressed here**: `tests/test_device_guard.py::test_no_new_local_device_resolution_or_cpu_defaults` (`pyramid.py` `cpu_literal` x1, allowed 0), `tests/test_large_image_and_transfer_efficiency.py::test_navier_cached_1d_broadcast_and_direction_cache`, and 2 errors in `tests/test_benchmark_harness.py::TestBugH6BaselinesAndQC`. Full non-slow suite at release: 2882 passed, 16 skipped, these 2 failed + 2 errors (the oscillation `cpu_literal` entries were fixed: `VoxelSeries.device` default None; despeckle CPU median allow-listed with its measured reason).
+- **Also**: `tests/test_audit_misc.py::test_diagnose_tier2_error_is_reported_not_swallowed` now also patches `os.path.getmtime` (the v6.45.1 classifier cache key read the mtime before the mocked `torch.load`; the test failed with FileNotFoundError when the weights are absent).
+- **Verification**: `tests/test_oscillation.py` 17 passed (driver phase under 60->80 bpm drift within 5 % of planted amplitude, fixed frequency < 0.5; fixed-frequency design = antsxslowflow formula to 1e-9; device OLS = float64 lstsq; matmul xcorr = FFT xcorr < 1e-5; in-mask smoothing = scipy normalized convolution 1.5e-6 for interior masks); `antsxqc.lint src/syntx` 0 findings.
+
+---
 
 ---
 

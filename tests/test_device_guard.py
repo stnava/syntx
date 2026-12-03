@@ -51,6 +51,7 @@ ALLOW = {
     ("robust_affine.py", "avail"): (3, "seeding and cache clearing"),
     ("syn.py", "avail"): (2, _CLEAR),
     ("benchmark/high_level.py", "cpu_literal"): (1, "explicit CPU baseline of a benchmark"),
+    ("oscillation/lag.py", "cpu_literal"): (1, "despeckle's 27-element neighbourhood median runs on the CPU by measurement: 0.03 s vs 1.2 s on MPS for 104x104x72"),
     ("benchmark/tune.py", "cpu_literal"): (2, "explicit CPU probe / documented exploratory evaluator default"),
     ("core/pipeline.py", "cpu_literal"): (1, "normalize_and_tensorize low-level default; JAX backend accepts only cpu"),
     ("core/smoothing.py", "cpu_literal"): (1, _LOWLEVEL),
