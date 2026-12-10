@@ -1,11 +1,24 @@
 # Tracking Summary
+- 2026-12-10 (v6.61.1): ISMRM 2027 motion-solver manuscript (`docs/abstracts/ISMRM_2027_motion_solver.{md,tex,pdf,html}`) and reproducible `--smoke`-gated head-to-head benchmark (`benchmarks/ismrm_ants_comparison.py`) against `ants.motion_correction` (`BOLDRigid`) across 6 3D ground-truth phantoms and 5 clinical scans ($n = 3$ isolated subprocess repeats): `88.4 s` vs. `535.0 s` (`6.0x` clinical cohort speedup, `100%` frame convergence) and `4.1x`–`13.2x` lower phantom FD error.
 - 2026-12-03 (v6.61.0, also): `determinant_summary(det, fixed=None, *, mask=None)`, `compute_jacobian_metrics(..., *, mask=None)`, `flow_jacobian_metrics(..., *, mask=None)`, `evaluate_registration_qc(..., *, mask=None)`: explicit anatomical masks for Jacobian/folding summaries (default unchanged: fixed-image intensity foreground via `ants.get_mask`, which drops dark tissue). Test `tests/test_determinant_summary_mask.py`. All remaining `get_mask` / binary-Otsu sites annotated for antsxqc lint R4-intensity-mask (axis inference before any mask, registration/benchmark foreground, display). Pin antsxqc>=0.9.0.
-current phase: v6.61.0 (`syntx.oscillation` batched per-slice GLM: fixed-shape slice chunks, one design/projection transfer per fit)
+current phase: v6.61.1 (ISMRM 2027 motion-solver benchmark suite & manuscript release)
 next WP: cohort deployment of syntx.oscillation via antsxfunctional (blast cohorts; see antsxfunctional docs/physiology_from_bold.md)
 blockers: none
-active work: none (v6.61.0 released 2026-12-03)
+active work: none (v6.61.1 released 2026-12-10)
 device: Apple Silicon MPS / NVIDIA CUDA NVRTC / CPU
-last updated: 2026-12-03
+last updated: 2026-12-10
+
+## R70 (ISMRM 2027 Motion Solver Head-to-Head Benchmark vs. `ants.motion_correction` & Manuscript Rebuild; v6.61.1, 2026-12-10)
+- **Reproducible `--smoke`-gated Benchmark (`benchmarks/ismrm_ants_comparison.py`)**:
+  - Runs every timed `syntx.motion_correction` and `ants.motion_correction` (`BOLDRigid`, 32-bin Mattes MI) evaluation in its own isolated subprocess (`_spawn_worker`, avoiding ITK single-thread contamination from `robust_affine`) across 6 3D ground-truth phantoms (`bold_rigid`, `bold_resp`, `asl`, `dwi_20`, `dwi_ms`, `slowflow`) and 5 clinical reference series (`sub-3315` BOLD $T=300$, `sub-EAS020` ASL+$M_0$ $T=25$, `sub-1003` PCASL $T=60$, `sub-BLAST031` AP DWI $T=100$, `sub-Blast-11` PA DWI $T=99$).
+  - Enforces matched 50 mm Power $L_1$ FD, identical demeaned 6-DOF pose scoring, identical respiratory band-limited FD ($0.18\text{--}0.50\text{ Hz}$ for $\text{TR} \le 2.78\text{ s}$), and matched linear vs. cubic B-spline DWI sharpness/SH-RMSE scoring.
+  - Measured results ($n = 3$ isolated repeats on Apple Silicon MPS / multi-threaded ITK): `syntx` reduces phantom FD error `4.1x`–`13.2x` on multi-state phantoms (`0.049–0.173 mm` vs. `0.558–0.714 mm`) and `6.3x`–`9.0x` on BOLD (`0.049` & `0.073 mm` vs. `0.307` & `0.661 mm`, including `0.011` vs. `0.016 mm` translation RMS on pure-rigid BOLD), and executes the 5-scan clinical cohort (`584` total volumes) in **`88.4 s`** (`100%` frame convergence) vs. **`535.0 s`** for `ants.motion_correction` (**`6.0x` cohort speedup**, faster on 5/5 clinical series, up to `9.6x` on high-motion multi-shell DWI).
+- **Manuscript & Figures (`docs/abstracts/ISMRM_2027_motion_solver.{md,tex,pdf,html}`, `docs/abstracts/figures/{ismrm_cases_figure,ismrm_fig4_ants_comparison}.png`)**:
+  - Updated all text, Table 2, Table 3, Figure 3, and new 3-panel Figure 4; rebuilt standalone 13-page `.pdf` (zero LaTeX/overfull warnings) and self-contained `.html`.
+- **Verification**:
+  - `python3 benchmarks/ismrm_ants_comparison.py --smoke --out /tmp/ismrm_smoke_test` -> `exit 0` (`3.5 s`); `python3 -m antsxqc.lint src/syntx` -> `0 finding(s)`; `pytest -q tests/test_implementation_standards.py tests/test_motion*.py` -> **`130 passed, 58 skipped`**.
+
+---
 
 ## R69 (`syntx.oscillation` cold-start: batched per-slice GLM; v6.61.0, 2026-12-03)
 - `harmonic_glm._fit_columns` / `_score_table_columns` run as batched products over fixed-size chunks of padded slice voxel groups (`VoxelSeries.padded_groups`, `SLICE_CHUNK = 24`); per-slice designs and projections cross to the device once per fit (was ~3000 small transfers and one MPS kernel compile per distinct slice shape). SOCOM 104x104x72x750, physio stage cold/warm: per-slice loop 9.3/3.9 s; chunk 8 5.4/4.4, 16 5.3/4.5, **24 4.4/4.1**, 72 4.5/4.2. In `run_rsfmri` (fresh process per session, as antsxmm runs it) physio 10.2 -> 5.3 s. Parity vs v6.60.0 on the same input: amplitude max rel diff 1.3e-6, partial R^2 4e-7, all wide columns identical.
