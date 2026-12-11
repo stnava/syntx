@@ -1117,6 +1117,7 @@ class SyNTo(nn.Module):
                 fixed_spacing_t = torch.tensor(fixed_spacing_rev, device=device, dtype=dtype)
                 fixed_origin_t = torch.tensor(fixed_origin_rev, device=device, dtype=dtype)
                 fixed_direction_t = torch.tensor(fixed_direction_rev, device=device, dtype=dtype)
+                _scale_norm_level = float(torch.mean((fixed_shape_t - 1.0) * fixed_spacing_t / 2.0).item())
 
                 img_fixed_shape_t = torch.tensor(list(img_spatial), device=device, dtype=dtype) if _eff_cstride_syn > 1 else fixed_shape_t
                 img_fixed_spacing_rev, _, _ = reverse_metadata(img_spacing_fixed, fixed_origin, fixed_direction)
@@ -1838,8 +1839,7 @@ class SyNTo(nn.Module):
                             # z, y, x); the penalty takes that grid's ITK-order spacing
                             l_jac_l = compute_jacobian_hinge_penalty(warp_l2r, physical_spacing=tuple(curr_spacing_fixed), epsilon=jac_eps)
                             l_jac_r = compute_jacobian_hinge_penalty(warp_r2l, physical_spacing=tuple(curr_spacing_fixed), epsilon=jac_eps)
-                            scale_norm = float(torch.mean((fixed_shape_t - 1.0) * fixed_spacing_t / 2.0).item())
-                            loss = loss + (jac_penalty_w / (scale_norm + 1e-6)) * (l_jac_l + l_jac_r)
+                            loss = loss + (jac_penalty_w / (_scale_norm_level + 1e-6)) * (l_jac_l + l_jac_r)
 
                         dd_loss_w = float(kwargs.get('digital_diffeomorphism_loss_weight', getattr(self, 'digital_diffeomorphism_loss_weight', 0.0)))
                         if dd_loss_w > 0.0:
@@ -1941,8 +1941,7 @@ class SyNTo(nn.Module):
                                         is_physical=True,
                                     )
                                     l_dd_tot = l_dd_tot + l_dd_comp
-                            scale_norm_dd = float(torch.mean((fixed_shape_t - 1.0) * fixed_spacing_t / 2.0).item())
-                            loss = loss + (dd_loss_w / (scale_norm_dd + 1e-6)) * l_dd_tot
+                            loss = loss + (dd_loss_w / (_scale_norm_level + 1e-6)) * l_dd_tot
 
                         if boot_active:
                             jitter_amp = float(kwargs.get('bootstrap_jitter_scale', getattr(self, 'bootstrap_jitter_scale', 0.30)))

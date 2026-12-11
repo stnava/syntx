@@ -102,8 +102,10 @@ def map_intensity_to_dataframe(
         label_df row, in the same order. A label with zero voxels in label_img gets
         value=NaN, not an error or a skipped row.
     """
-    scalar_arr = scalar_img.numpy().astype(float)
-    label_arr = label_img.numpy().astype(int)
+    scalar_raw = scalar_img.view() if hasattr(scalar_img, "view") else scalar_img.numpy()
+    label_raw = label_img.view() if hasattr(label_img, "view") else label_img.numpy()
+    scalar_arr = np.asarray(scalar_raw, dtype=float)
+    label_arr = np.asarray(label_raw, dtype=int)
 
     if stat != "median" and not np.isnan(scalar_arr).any():
         lbl_flat = label_arr.ravel()
@@ -193,7 +195,7 @@ def roi_summary_wide(
       falls back to ``{prefix}Label{N}.{value_name}`` only for unknown label IDs or when
       ``include_label_names=False``.
     """
-    lab_arr = label_img.numpy()
+    lab_arr = label_img.view() if hasattr(label_img, "view") else label_img.numpy()
     present_labels = sorted(int(v) for v in np.unique(lab_arr) if v > 0)
     if not present_labels:
         return pd.DataFrame([{}])
