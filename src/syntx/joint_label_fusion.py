@@ -465,11 +465,90 @@ def _compute_weights_on_solve_set(
 
     if r_search > 0:
         assert isinstance(atlases_t, list)
+        if dim == 3 and K <= 64 and (solver == "cholesky" or mode == "patch"):
+            from ._aot import get_aot_ext
+
+            _c = get_aot_ext()
+            if _c is not None and target_ext is not None and atlases_ext is not None:
+                t_ext_3d = target_ext[0, 0]
+                a_ext_4d = torch.cat([a[0] for a in atlases_ext], dim=0)
+                oid_2d = torch.stack([o.reshape(-1).to(torch.int32) for o in off_ids], dim=0)
+                off_i32 = torch.tensor(offsets, dtype=torch.int32, device=dev)
+                mode_code = 0 if mode == "joint" else 1
+                w_km, bad_m = _c.jlf_sparse_cov_shrink_cholesky_3d(
+                    t_ext_3d,
+                    a_ext_4d,
+                    oid_2d,
+                    off_i32,
+                    xidx,
+                    int(sub_shape[0]),
+                    int(sub_shape[1]),
+                    int(sub_shape[2]),
+                    int(margin),
+                    int(rad),
+                    mode_code,
+                    float(beta),
+                    float(rho),
+                    bool(nonnegative),
+                    bool(patch_norm),
+                    float(_SHRINK_C),
+                )
+                if mode_code == 0 and bool(bad_m.any().item()):
+                    bad_idx = bad_m.nonzero(as_tuple=False).squeeze(1)
+                    w_bad = _gather_weights(
+                        target_ext,
+                        atlases_ext,
+                        off_ids,
+                        offsets,
+                        xidx[bad_idx],
+                        sub_shape,
+                        margin,
+                        rad,
+                        mode,
+                        beta,
+                        rho,
+                        solver,
+                        nonnegative,
+                        stats,
+                        dev,
+                        patch_norm,
+                    )
+                    w_km[:, bad_idx] = w_bad.T
+                return w_km if return_km else w_km.T.contiguous()
         w_mk = _gather_weights(
             target_ext, atlases_ext, off_ids, offsets, xidx, sub_shape, margin, rad,
             mode, beta, rho, solver, nonnegative, stats, dev, patch_norm,
         )
         return w_mk.T.contiguous() if return_km else w_mk
+
+    if dim == 3 and K <= 64 and (solver == "cholesky" or mode == "patch") and dev.type == "cpu":
+        from ._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            t_3d = target_t[0, 0]
+            a_4d = atlases_t[0] if is_cat else torch.cat([a[0] for a in atlases_t], dim=0)
+            mode_code = 0 if mode == "joint" else 1
+            w_km, bad_m = _c.jlf_sparse_cov_shrink_cholesky_3d(
+                t_3d,
+                a_4d,
+                None,
+                None,
+                xidx,
+                int(sub_shape[0]),
+                int(sub_shape[1]),
+                int(sub_shape[2]),
+                0,
+                int(rad),
+                mode_code,
+                float(beta),
+                float(rho),
+                bool(nonnegative),
+                bool(patch_norm),
+                float(_SHRINK_C),
+            )
+            if not (mode_code == 0 and bool(bad_m.any().item())):
+                return w_km if return_km else w_km.T.contiguous()
     if mode == "patch":
         t_sum = _box_sum(target_t, rad)
         t2_sum = _box_sum(target_t * target_t, rad)
@@ -611,32 +690,55 @@ def _vote_parcellation(
             del w_d
         else:
             assert W_full is not None and isinstance(labels_ext_dense, list)
-            rows = torch.arange(M, device=dev)
-            ext_shape = [n + 2 * margin for n in sub_shape]
-            st = [int(np.prod(ext_shape[d + 1:])) for d in range(dim)]
-            rem, base = didx, torch.zeros_like(didx)
-            for d in range(dim - 1, -1, -1):
-                base = base + (rem % sub_shape[d] + margin) * st[d]
-                rem = rem // sub_shape[d]
-            shift_flat = [int(sum(o * s for o, s in zip(off, st))) for off in offsets]
-            sub_st = [int(np.prod(sub_shape[d + 1:])) for d in range(dim)]
-            coords, rem = [], didx
-            for d in range(dim - 1, -1, -1):
-                coords.insert(0, rem % sub_shape[d])
-                rem = rem // sub_shape[d]
-            shift_t = torch.tensor(shift_flat, dtype=torch.long, device=dev)
-            off_flat = [o[0, 0].reshape(-1) for o in off_ids]
-            lab_flat = [l[0, 0].reshape(-1) for l in labels_ext_dense]
-            for delta in itertools.product(range(-rad, rad + 1), repeat=dim):
-                xf = torch.zeros_like(didx)
-                valid = torch.ones_like(didx, dtype=torch.bool)
-                for d in range(dim):
-                    xc = coords[d] + delta[d]
-                    valid &= (xc >= 0) & (xc < sub_shape[d])
-                    xf = xf + xc.clamp(0, sub_shape[d] - 1) * sub_st[d]
-                for i in range(K):
-                    w = W_full[i][xf] * valid
-                    P[rows, lab_flat[i][base + shift_t[off_flat[i][xf]]]] += w
+            _c_vote = None
+            if dim == 3:
+                from ._aot import get_aot_ext
+
+                _c_vote = get_aot_ext()
+            if _c_vote is not None:
+                lbl_4d = torch.cat([l[0].to(torch.int32) for l in labels_ext_dense], dim=0)
+                oid_2d = torch.stack([o[0, 0].reshape(-1).to(torch.int32) for o in off_ids], dim=0)
+                off_i32 = torch.tensor(offsets, dtype=torch.int32, device=dev)
+                P = _c_vote.jlf_overlapping_patch_vote_3d(
+                    lbl_4d,
+                    oid_2d,
+                    off_i32,
+                    W_full,
+                    didx,
+                    int(num_classes),
+                    int(sub_shape[0]),
+                    int(sub_shape[1]),
+                    int(sub_shape[2]),
+                    int(margin),
+                    int(rad),
+                )
+            else:
+                rows = torch.arange(M, device=dev)
+                ext_shape = [n + 2 * margin for n in sub_shape]
+                st = [int(np.prod(ext_shape[d + 1:])) for d in range(dim)]
+                rem, base = didx, torch.zeros_like(didx)
+                for d in range(dim - 1, -1, -1):
+                    base = base + (rem % sub_shape[d] + margin) * st[d]
+                    rem = rem // sub_shape[d]
+                shift_flat = [int(sum(o * s for o, s in zip(off, st))) for off in offsets]
+                sub_st = [int(np.prod(sub_shape[d + 1:])) for d in range(dim)]
+                coords, rem = [], didx
+                for d in range(dim - 1, -1, -1):
+                    coords.insert(0, rem % sub_shape[d])
+                    rem = rem // sub_shape[d]
+                shift_t = torch.tensor(shift_flat, dtype=torch.long, device=dev)
+                off_flat = [o[0, 0].reshape(-1) for o in off_ids]
+                lab_flat = [l[0, 0].reshape(-1) for l in labels_ext_dense]
+                for delta in itertools.product(range(-rad, rad + 1), repeat=dim):
+                    xf = torch.zeros_like(didx)
+                    valid = torch.ones_like(didx, dtype=torch.bool)
+                    for d in range(dim):
+                        xc = coords[d] + delta[d]
+                        valid &= (xc >= 0) & (xc < sub_shape[d])
+                        xf = xf + xc.clamp(0, sub_shape[d] - 1) * sub_st[d]
+                    for i in range(K):
+                        w = W_full[i][xf] * valid
+                        P[rows, lab_flat[i][base + shift_t[off_flat[i][xf]]]] += w
 
         P = P / torch.clamp_min(P.sum(dim=1, keepdim=True), 1e-12)
         # Ties go to the smallest compact class index, which equals the smallest original label since u_labels is sorted.
@@ -849,9 +951,60 @@ def joint_label_fusion_multi(
         assert isinstance(atlases_t, list)
         offsets = _search_offsets(r_search, dim)
         atlases_ext, target_ext = atlases_t, to_f(_crop(target_arr))
-        atlases_t, off_ids, frac_shifted = _search_best_patch_offsets(
-            target_t, atlases_ext, offsets, margin, rad, sub_shape, roi_mask[slicer], dev
-        )
+        _c_search = None
+        if dim == 3:
+            from ._aot import get_aot_ext
+
+            _c_search = get_aot_ext()
+        if _c_search is not None:
+            roi_crop_t = torch.from_numpy(np.ascontiguousarray(roi_mask[slicer])).to(dev)
+            if skip_consensus:
+                k_rs = 2 * r_search + 1
+                pot_dis = torch.zeros(sub_shape, dtype=torch.bool, device=dev)
+                for l_seq_ext in labels_ext_by_p.values():
+                    assert isinstance(l_seq_ext, list)
+                    l_cat = torch.cat([l[0].to(torch.float32) for l in l_seq_ext], dim=0).unsqueeze(0)  # (1, K, E0, E1, E2)
+                    p_hi = F.max_pool3d(l_cat, kernel_size=(k_rs, 1, 1), stride=1, padding=0)
+                    p_hi = F.max_pool3d(p_hi, kernel_size=(1, k_rs, 1), stride=1, padding=0)
+                    p_hi = F.max_pool3d(p_hi, kernel_size=(1, 1, k_rs), stride=1, padding=0)
+                    p_lo = -F.max_pool3d(-l_cat, kernel_size=(k_rs, 1, 1), stride=1, padding=0)
+                    p_lo = -F.max_pool3d(-p_lo, kernel_size=(1, k_rs, 1), stride=1, padding=0)
+                    p_lo = -F.max_pool3d(-p_lo, kernel_size=(1, 1, k_rs), stride=1, padding=0)
+                    sl_r = (slice(rad, rad + sub_shape[0]), slice(rad, rad + sub_shape[1]), slice(rad, rad + sub_shape[2]))
+                    pot_dis |= p_hi[0, :, sl_r[0], sl_r[1], sl_r[2]].amax(dim=0) != p_lo[0, :, sl_r[0], sl_r[1], sl_r[2]].amin(dim=0)
+                    del l_cat, p_hi, p_lo
+                dil_dis = _box_sum(pot_dis.unsqueeze(0).unsqueeze(0).to(torch.float32), rad)[0, 0] > 0.5
+                eval_idx = (roi_crop_t | dil_dis).reshape(-1).nonzero(as_tuple=False).squeeze(1)
+                del pot_dis, dil_dis
+            else:
+                eval_idx = torch.arange(N, dtype=torch.long, device=dev)
+
+            t_ext_3d = target_ext[0, 0]
+            a_ext_4d = torch.cat([a[0] for a in atlases_ext], dim=0)
+            off_i32 = torch.tensor(offsets, dtype=torch.int32, device=dev)
+            sel_a_4d, sel_o_4d = _c_search.jlf_local_patch_search_3d(
+                t_ext_3d,
+                a_ext_4d,
+                off_i32,
+                eval_idx,
+                int(sub_shape[0]),
+                int(sub_shape[1]),
+                int(sub_shape[2]),
+                int(margin),
+                int(rad),
+            )
+            atlases_t = [sel_a_4d[k_i].unsqueeze(0).unsqueeze(0) for k_i in range(K)]
+            off_ids = [sel_o_4d[k_i].to(torch.long).unsqueeze(0).unsqueeze(0) for k_i in range(K)]
+            n_roi_tot = max(int(roi_crop_t.sum().item()), 1)
+            frac_shifted = [
+                float(((sel_o_4d[k_i] != 0) & roi_crop_t).sum().item()) / float(n_roi_tot)
+                for k_i in range(K)
+            ]
+            del sel_a_4d, sel_o_4d, roi_crop_t, eval_idx
+        else:
+            atlases_t, off_ids, frac_shifted = _search_best_patch_offsets(
+                target_t, atlases_ext, offsets, margin, rad, sub_shape, roi_mask[slicer], dev
+            )
         labels_sel_by_p: dict[str, list[torch.Tensor] | torch.Tensor] = {
             p_name: _gather_selected_labels(l_ext, off_ids, offsets, sub_shape, margin, dev)  # type: ignore[arg-type]
             for p_name, l_ext in labels_ext_by_p.items()

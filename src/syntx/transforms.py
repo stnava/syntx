@@ -693,6 +693,16 @@ class TransformChain:
             mode = "genericlabel"
         elif interp_lower == "bspline":
             mode = "bspline"
+        elif interp_lower in (
+            "hammingwindowedsinc",
+            "cosinewindowedsinc",
+            "welchwindowedsinc",
+            "lanczoswindowedsinc",
+            "blackmanwindowedsinc",
+            "sinc",
+            "gaussian",
+        ):
+            mode = "lanczoswindowedsinc" if interp_lower == "sinc" else interp_lower
         else:
             out_img = _ants_path()
             if return_tensor:
@@ -1087,6 +1097,12 @@ def _pad_mirror_2_3d(x: torch.Tensor) -> torch.Tensor:
 
 def _bspline_prefilter_and_pad_5d(t_bcdhw: torch.Tensor) -> torch.Tensor:
     """Compute cubic B-spline coefficients on ``(B, C, Z, Y, X)`` and mirror-pad by 2 voxels."""
+    if t_bcdhw.dtype in (torch.float32, torch.float64):
+        from ._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            return _c.bspline_prefilter_3d_iir(t_bcdhw, True)
     tgt_dev = t_bcdhw.device
     dt = t_bcdhw.dtype
     nz, ny, nx = int(t_bcdhw.shape[2]), int(t_bcdhw.shape[3]), int(t_bcdhw.shape[4])
@@ -1109,11 +1125,27 @@ def _sample_bspline_padded_5d(
     scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Evaluate 3D cubic B-spline on mirror-padded coefficients ``c_pad`` ``(B, C, Z+4, Y+4, X+4)``
-    at continuous voxel indices ``cidx_b`` ``(1|B, N_pts, 3)`` via fused GPU kernel (MPS / CUDA NVRTC)
-    or exact 8-tap trilinear decomposition (Sigg & Hadwiger 2005) on CPU, returning ``(B, C, N_pts)``."""
+    at continuous voxel indices ``cidx_b`` ``(1|B, N_pts, 3)`` via AOT ``syntx._C`` 64-tap SIMD,
+    fused GPU kernel (MPS / CUDA NVRTC), or exact 8-tap trilinear decomposition fallback."""
+    shape_xyz = (int(c_pad.shape[4]) - 4, int(c_pad.shape[3]) - 4, int(c_pad.shape[2]) - 4)
+    if c_pad.device.type == "cpu" and c_pad.dtype in (torch.float32, torch.float64):
+        from ._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            return _c.bspline_sample_cidx_3d(
+                c_pad,
+                cidx_b,
+                int(shape_xyz[0]),
+                int(shape_xyz[1]),
+                int(shape_xyz[2]),
+                bool(check_inside),
+                float(defaultvalue),
+                scales,
+            )
+
     from .core.kernels import fused_bspline_sample_cidx_3d
 
-    shape_xyz = (int(c_pad.shape[4]) - 4, int(c_pad.shape[3]) - 4, int(c_pad.shape[2]) - 4)
     fast = fused_bspline_sample_cidx_3d(
         c_pad,
         cidx_b,
@@ -1124,6 +1156,22 @@ def _sample_bspline_padded_5d(
     )
     if fast is not None:
         return fast
+
+    if c_pad.dtype in (torch.float32, torch.float64):
+        from ._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            return _c.bspline_sample_cidx_3d(
+                c_pad,
+                cidx_b,
+                int(shape_xyz[0]),
+                int(shape_xyz[1]),
+                int(shape_xyz[2]),
+                bool(check_inside),
+                float(defaultvalue),
+                scales,
+            )
 
     b_sz, n_ch = int(c_pad.shape[0]), int(c_pad.shape[1])
     n_pts = int(cidx_b.shape[1])
@@ -1192,6 +1240,173 @@ def _sample_bspline_padded_5d(
 # 3. Internal ITK-Exact Sampling & Jacobian Kernels
 # ==============================================================================
 
+
+def _sample_windowed_sinc_5d(
+    vol_bcdhw: torch.Tensor,
+    cidx_b: torch.Tensor,
+    *,
+    window_kind: int = 0,
+    radius: int = 3,
+    check_inside: bool = True,
+    defaultvalue: float = 0.0,
+) -> torch.Tensor:
+    """Evaluate 3D ITK ``WindowedSincInterpolateImageFunction`` (``VRadius=3``, ``ConstantBoundaryCondition``)."""
+    from ._aot import get_aot_ext
+
+    _c = get_aot_ext()
+    if _c is not None:
+        return _c.windowed_sinc_sample_3d(
+            vol_bcdhw, cidx_b, int(window_kind), int(radius), bool(check_inside), float(defaultvalue)
+        )
+
+    # Pure-PyTorch exact fallback when AOT extension is disabled
+    b_sz, n_ch, nz, ny, nx = (int(s) for s in vol_bcdhw.shape)
+    ci = cidx_b if cidx_b.dim() == 3 else cidx_b.view(1, -1, 3)
+    n_pts = int(ci.shape[1])
+    b_grid = int(ci.shape[0])
+    shape_t = torch.tensor([nx, ny, nz], dtype=vol_bcdhw.dtype, device=vol_bcdhw.device)
+    inside = (
+        ((ci >= -0.5 - 1e-5) & (ci < (shape_t - 0.5) - 1e-5)).all(dim=-1)
+        if check_inside
+        else None
+    )
+    bf = torch.floor(ci)
+    dist = ci - bf
+    r_f = float(radius)
+    pi_f = float(np.pi)
+    offs = torch.arange(1 - radius, radius + 1, device=ci.device, dtype=ci.dtype)  # (2R,)
+    x_arg = dist.unsqueeze(-1) - offs.view(1, 1, 1, -1)  # (bg, N, 3, 2R)
+    pi_x = pi_f * x_arg
+    sinc = torch.where(x_arg == 0.0, torch.ones_like(x_arg), torch.sin(pi_x) / torch.where(x_arg == 0.0, torch.ones_like(pi_x), pi_x))
+    if window_kind == 0:
+        win = 0.54 + 0.46 * torch.cos(pi_x / r_f)
+    elif window_kind == 1:
+        win = torch.cos(0.5 * pi_x / r_f)
+    elif window_kind == 2:
+        win = 1.0 - (x_arg / r_f).square()
+    elif window_kind == 3:
+        z_arg = pi_x / r_f
+        win = torch.where(x_arg == 0.0, torch.ones_like(x_arg), torch.sin(z_arg) / torch.where(x_arg == 0.0, torch.ones_like(z_arg), z_arg))
+    else:
+        win = 0.42 + 0.5 * torch.cos(pi_x / r_f) + 0.08 * torch.cos(2.0 * pi_x / r_f)
+    w_all = win * sinc  # (bg, N, 3, 2R)
+    idx_all = bf.to(torch.long).unsqueeze(-1) + offs.to(torch.long).view(1, 1, 1, -1)
+
+    out = torch.zeros((b_sz, n_ch, n_pts), dtype=vol_bcdhw.dtype, device=vol_bcdhw.device)
+    pt_chunk = 65536
+    for s0 in range(0, n_pts, pt_chunk):
+        s1 = min(n_pts, s0 + pt_chunk)
+        ix_c = idx_all[:, s0:s1, 0, :]
+        iy_c = idx_all[:, s0:s1, 1, :]
+        iz_c = idx_all[:, s0:s1, 2, :]
+        vx = (ix_c >= 0) & (ix_c < nx)
+        vy = (iy_c >= 0) & (iy_c < ny)
+        vz = (iz_c >= 0) & (iz_c < nz)
+        wx_c = w_all[:, s0:s1, 0, :] * vx.to(vol_bcdhw.dtype)
+        wy_c = w_all[:, s0:s1, 1, :] * vy.to(vol_bcdhw.dtype)
+        wz_c = w_all[:, s0:s1, 2, :] * vz.to(vol_bcdhw.dtype)
+        ix_s = ix_c.clamp(0, max(nx - 1, 0))
+        iy_s = iy_c.clamp(0, max(ny - 1, 0)) * nx
+        iz_s = iz_c.clamp(0, max(nz - 1, 0)) * (ny * nx)
+        flat_idx = (
+            iz_s.unsqueeze(-1).unsqueeze(-1)
+            + iy_s.unsqueeze(-2).unsqueeze(-1)
+            + ix_s.unsqueeze(-2).unsqueeze(-2)
+        ).reshape(b_grid, s1 - s0, -1)
+        w3 = (
+            wz_c.unsqueeze(-1).unsqueeze(-1)
+            * wy_c.unsqueeze(-2).unsqueeze(-1)
+            * wx_c.unsqueeze(-2).unsqueeze(-2)
+        ).reshape(b_grid, s1 - s0, -1)
+        vol_flat = vol_bcdhw.reshape(b_sz, n_ch, -1)
+        for b in range(b_sz):
+            bg = 0 if b_grid == 1 else b
+            gathered = vol_flat[b][:, flat_idx[bg]]  # (C, chunk, 216)
+            out[b, :, s0:s1] = (gathered * w3[bg].unsqueeze(0)).sum(dim=-1)
+    if inside is not None:
+        m = inside.to(out.dtype).unsqueeze(1)
+        if b_grid == 1 and b_sz > 1:
+            m = m.expand(b_sz, 1, n_pts)
+        out = out * m if defaultvalue == 0.0 else (out * m + float(defaultvalue) * (1.0 - m))
+    return out
+
+
+def _sample_gaussian_itk_5d(
+    vol_bcdhw: torch.Tensor,
+    cidx_b: torch.Tensor,
+    *,
+    sigma_vox_xyz: tuple[float, float, float] = (1.0, 1.0, 1.0),
+    alpha: float = 1.0,
+    check_inside: bool = True,
+    defaultvalue: float = 0.0,
+) -> torch.Tensor:
+    """Evaluate 3D ITK ``GaussianInterpolateImageFunction`` (``erf`` CDF differences)."""
+    sv_t = torch.tensor(sigma_vox_xyz, dtype=torch.float64)
+    from ._aot import get_aot_ext
+
+    _c = get_aot_ext()
+    if _c is not None:
+        return _c.gaussian_sample_3d(
+            vol_bcdhw, cidx_b, sv_t, float(alpha), bool(check_inside), float(defaultvalue)
+        )
+
+    # Pure-PyTorch exact fallback when AOT extension is disabled (default alpha=1, sigma=1 -> <= 3 taps/axis)
+    b_sz, n_ch, nz, ny, nx = (int(s) for s in vol_bcdhw.shape)
+    ci = cidx_b if cidx_b.dim() == 3 else cidx_b.view(1, -1, 3)
+    n_pts = int(ci.shape[1])
+    b_grid = int(ci.shape[0])
+    shape_t = torch.tensor([nx, ny, nz], dtype=vol_bcdhw.dtype, device=vol_bcdhw.device)
+    inside = (
+        ((ci >= -0.5 - 1e-5) & (ci < (shape_t - 0.5) - 1e-5)).all(dim=-1)
+        if check_inside
+        else None
+    )
+    out = torch.zeros((b_sz, n_ch, n_pts), dtype=vol_bcdhw.dtype, device=vol_bcdhw.device)
+    sizes = (nx, ny, nz)
+    cuts = [float(sigma_vox_xyz[d]) * float(alpha) for d in range(3)]
+    sfs = [1.0 / (float(np.sqrt(2.0)) * max(float(sigma_vox_xyz[d]), 1e-6)) for d in range(3)]
+    max_taps = [int(np.ceil(2.0 * cuts[d])) + 1 for d in range(3)]
+    pt_chunk = 65536
+    vol_flat = vol_bcdhw.reshape(b_sz, n_ch, -1)
+    for s0 in range(0, n_pts, pt_chunk):
+        s1 = min(n_pts, s0 + pt_chunk)
+        cc = ci[:, s0:s1, :]
+        idx_axes = []
+        w_axes = []
+        for d in range(3):
+            nd_sz = sizes[d]
+            cd = cc[..., d]
+            beg = torch.floor(cd + 0.5 - cuts[d]).to(torch.long).clamp(min=0, max=max(nd_sz - 1, 0))
+            hi = torch.ceil(cd + 0.5 + cuts[d]).to(torch.long).clamp(min=0, max=nd_sz)
+            hi = torch.maximum(hi, (beg + 1).clamp(max=nd_sz))
+            ks = torch.arange(max_taps[d], device=ci.device, dtype=torch.long).view(1, 1, -1)
+            pos = beg.unsqueeze(-1) + ks
+            val_m = pos < hi.unsqueeze(-1)
+            t_lo = (-0.5 - cd.unsqueeze(-1) + pos.to(cd.dtype)) * sfs[d]
+            w_raw = (torch.erf(t_lo + sfs[d]) - torch.erf(t_lo)) * val_m.to(cd.dtype)
+            w_sum = w_raw.sum(dim=-1, keepdim=True).clamp(min=1e-20)
+            w_axes.append(w_raw / w_sum)
+            idx_axes.append(pos.clamp(0, max(nd_sz - 1, 0)))
+        flat_idx = (
+            (idx_axes[2] * (ny * nx)).unsqueeze(-1).unsqueeze(-1)
+            + (idx_axes[1] * nx).unsqueeze(-2).unsqueeze(-1)
+            + idx_axes[0].unsqueeze(-2).unsqueeze(-2)
+        ).reshape(b_grid, s1 - s0, -1)
+        w3 = (
+            w_axes[2].unsqueeze(-1).unsqueeze(-1)
+            * w_axes[1].unsqueeze(-2).unsqueeze(-1)
+            * w_axes[0].unsqueeze(-2).unsqueeze(-2)
+        ).reshape(b_grid, s1 - s0, -1)
+        for b in range(b_sz):
+            bg = 0 if b_grid == 1 else b
+            out[b, :, s0:s1] = (vol_flat[b][:, flat_idx[bg]] * w3[bg].unsqueeze(0)).sum(dim=-1)
+    if inside is not None:
+        m = inside.to(out.dtype).unsqueeze(1)
+        if b_grid == 1 and b_sz > 1:
+            m = m.expand(b_sz, 1, n_pts)
+        out = out * m if defaultvalue == 0.0 else (out * m + float(defaultvalue) * (1.0 - m))
+    return out
+
 def _sample_field_itk(
     field: ContinuousField,
     pts_phys: torch.Tensor,
@@ -1219,6 +1434,37 @@ def _sample_field_itk(
         )
         C = field.tensor.shape[1]
         return sampled_b.view(C, -1).T.contiguous() if field.is_vector else sampled_b.view(-1)
+
+    _sinc_kinds = {
+        "hammingwindowedsinc": 0,
+        "cosinewindowedsinc": 1,
+        "welchwindowedsinc": 2,
+        "lanczoswindowedsinc": 3,
+        "blackmanwindowedsinc": 4,
+    }
+    if mode in _sinc_kinds:
+        sampled_s = _sample_windowed_sinc_5d(
+            field.tensor,
+            cidx.unsqueeze(0),
+            window_kind=_sinc_kinds[mode],
+            radius=3,
+            check_inside=True,
+            defaultvalue=defaultvalue,
+        )
+        C = field.tensor.shape[1]
+        return sampled_s.view(C, -1).T.contiguous() if field.is_vector else sampled_s.view(-1)
+
+    if mode == "gaussian":
+        sampled_g = _sample_gaussian_itk_5d(
+            field.tensor,
+            cidx.unsqueeze(0),
+            sigma_vox_xyz=(1.0, 1.0, 1.0),
+            alpha=1.0,
+            check_inside=True,
+            defaultvalue=defaultvalue,
+        )
+        C = field.tensor.shape[1]
+        return sampled_g.view(C, -1).T.contiguous() if field.is_vector else sampled_g.view(-1)
 
     if mode == "genericlabel" and not field.is_vector:
         from .core.kernels import fused_genericlabel_8corner_3d
@@ -1619,6 +1865,14 @@ def _polar_svd_3x3(mat: torch.Tensor) -> torch.Tensor:
     orig_shape = mat.shape
     if mat.numel() == 0:
         return mat.clone()
+    if mat.dtype in (torch.float32, torch.float64):
+        from ._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            work_dt = torch.float32 if mat.device.type == "mps" else torch.float64
+            r_aot = _c.polar_decomp_3x3(mat.detach().to(work_dt))
+            return r_aot.to(dtype=mat.dtype).reshape(orig_shape)
     if mat.device.type == "cpu":
         m_cpu = mat.detach().numpy().astype(np.float64).reshape(-1, 3, 3)
         r = _polar_svd_cpu_exact(m_cpu)
@@ -1757,6 +2011,19 @@ def _ppd_reorient_sym6(
     6-component symmetric tensors ``[Dxx, Dxy, Dxz, Dyy, Dyz, Dzz]`` of shape ``(N, 6)`` using
     local inverse Jacobian matrices ``f_mat`` of shape ``(N, 3, 3)`` (or ``(1, 3, 3)``)."""
     n_pts = sym6.shape[0]
+    if n_pts == 0:
+        return np.zeros((0, 6), dtype=np.float32)
+    from ._aot import get_aot_ext
+
+    _c = get_aot_ext()
+    if _c is not None:
+        s_t = torch.from_numpy(np.ascontiguousarray(sym6, dtype=np.float64))
+        f_arr = np.asarray(f_mat, dtype=np.float64)
+        if f_arr.ndim == 2:
+            f_arr = f_arr[None, :, :]
+        f_t = torch.from_numpy(np.ascontiguousarray(f_arr, dtype=np.float64))
+        return _c.sym3x3_ppd_reorient(s_t, f_t, bool(from_log_domain)).numpy()
+
     nonzero = np.any(np.abs(sym6) > 0.0, axis=-1)
     out = np.zeros((n_pts, 6), dtype=np.float32)
     if not np.any(nonzero):
@@ -1824,24 +2091,30 @@ def _apply_tensor_3d(
         raise ValueError(f"imagetype=2 expects a 6-component symmetric tensor image, got shape {arr_in.shape}")
 
     flat_in = arr_in.reshape(-1, 6)
-    pos_mask = (flat_in[:, 0] > 0.0) & (flat_in[:, 3] > 0.0) & (flat_in[:, 5] > 0.0)
-    log_flat = np.zeros_like(flat_in, dtype=np.float32)
-    if np.any(pos_mask):
-        d_pos = flat_in[pos_mask][:, _SYM6_TO_3X3]
-        w, v = np.linalg.eigh(d_pos)
-        log_w = np.log(np.clip(w, 1e-10, None))
-        log_d = np.einsum("nik,nk,njk->nij", v, log_w, v)
-        log_flat[pos_mask] = np.stack(
-            [
-                log_d[:, 0, 0],
-                log_d[:, 0, 1],
-                log_d[:, 0, 2],
-                log_d[:, 1, 1],
-                log_d[:, 1, 2],
-                log_d[:, 2, 2],
-            ],
-            axis=-1,
-        ).astype(np.float32)
+    from ._aot import get_aot_ext
+
+    _c = get_aot_ext()
+    if _c is not None:
+        log_flat = _c.sym3x3_log_encode(torch.from_numpy(np.ascontiguousarray(flat_in, dtype=np.float64))).numpy()
+    else:
+        pos_mask = (flat_in[:, 0] > 0.0) & (flat_in[:, 3] > 0.0) & (flat_in[:, 5] > 0.0)
+        log_flat = np.zeros_like(flat_in, dtype=np.float32)
+        if np.any(pos_mask):
+            d_pos = flat_in[pos_mask][:, _SYM6_TO_3X3]
+            w, v = np.linalg.eigh(d_pos)
+            log_w = np.log(np.clip(w, 1e-10, None))
+            log_d = np.einsum("nik,nk,njk->nij", v, log_w, v)
+            log_flat[pos_mask] = np.stack(
+                [
+                    log_d[:, 0, 0],
+                    log_d[:, 0, 1],
+                    log_d[:, 0, 2],
+                    log_d[:, 1, 1],
+                    log_d[:, 1, 2],
+                    log_d[:, 2, 2],
+                ],
+                axis=-1,
+            ).astype(np.float32)
     log_arr = log_flat.reshape(arr_in.shape)
 
     field = ContinuousField(
@@ -2047,6 +2320,16 @@ def _apply_timeseries_4d(
         mode = "genericlabel"
     elif interp_lower == "bspline":
         mode = "bspline"
+    elif interp_lower in (
+        "hammingwindowedsinc",
+        "cosinewindowedsinc",
+        "welchwindowedsinc",
+        "lanczoswindowedsinc",
+        "blackmanwindowedsinc",
+        "sinc",
+        "gaussian",
+    ):
+        mode = "lanczoswindowedsinc" if interp_lower == "sinc" else interp_lower
     else:
         return ants.apply_transforms(
             fixed=reference,

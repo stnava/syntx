@@ -216,7 +216,17 @@ def compute_image_distance_transform(
                 )
                 edt = (-diag_span * np.ones_like(sl, dtype=np.float32)) if signed else np.zeros_like(sl, dtype=np.float32)
             else:
-                if signed:
+                if sl.ndim == 3:
+                    from ...spatial import edt_physical_3d
+
+                    sp3 = tuple(float(s) for s in sampling) if sampling is not None else (1.0, 1.0, 1.0)
+                    if signed:
+                        d_out = edt_physical_3d(~fg, spacing=sp3)
+                        d_in = edt_physical_3d(fg, spacing=sp3)
+                        edt = d_out - d_in
+                    else:
+                        edt = edt_physical_3d(~fg, spacing=sp3)
+                elif signed:
                     d_out = ndi.distance_transform_edt(~fg, sampling=sampling)
                     d_in = ndi.distance_transform_edt(fg, sampling=sampling)
                     edt = d_out - d_in

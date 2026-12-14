@@ -501,6 +501,22 @@ class DeterministicGridSample(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         input, grid = ctx.saved_tensors
+        if input.dim() in (4, 5) and input.dtype in (torch.float32, torch.float64):
+            if input.device.type != 'mps' or (input.dtype == torch.float32 and grid.dtype == torch.float32):
+                from .._aot import get_aot_ext
+
+                _c = get_aot_ext()
+                if _c is not None:
+                    pm_code = 1 if ctx.padding_mode == 'border' else 0
+                    gi, gg = _c.deterministic_grid_sample_bwd(
+                        grad_out,
+                        input,
+                        grid,
+                        pm_code,
+                        bool(ctx.needs_input_grad[0]),
+                        bool(ctx.needs_input_grad[1]),
+                    )
+                    return (gi if ctx.needs_input_grad[0] else None), (gg if ctx.needs_input_grad[1] else None), None
         if input.device.type == 'mps' and input.dtype == torch.float32 and grid.dtype == torch.float32:
             from .mps_kernels import grid_sample_backward_mps
             grad_input, grad_grid = grid_sample_backward_mps(
@@ -511,6 +527,15 @@ class DeterministicGridSample(torch.autograd.Function):
             grad_out, input, grid, ctx.padding_mode,
             need_input=ctx.needs_input_grad[0], need_grid=ctx.needs_input_grad[1])
         return grad_input, grad_grid, None
+
+
+def deterministic_grid_sample_3d_fwd_bwd(
+    input: torch.Tensor,
+    grid: torch.Tensor,
+    padding_mode: str = 'border',
+) -> torch.Tensor:
+    """Bit-reproducible ``F.grid_sample(..., mode='bilinear', align_corners=True)`` forward + AOT Q64 backward."""
+    return DeterministicGridSample.apply(input, grid, padding_mode)
 
 
 def _deterministic_grid_sample_backward(grad_out, input, grid, padding_mode, need_input=True, need_grid=True):

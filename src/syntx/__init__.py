@@ -101,11 +101,15 @@ from .syngs_jax import (
 )
 from . import spatial
 from .spatial import (
+    connected_components_3d,
     crop_background,
     deformation_gradient,
+    edt_physical_3d,
+    geodesic_bipolar_arclength_3d,
     plan_safe_registration_crop,
     polar_rotation_field,
     polar_rotation_field_torch,
+    propagate_labels_geodesic_3d,
     uncrop_displacement_tensor_zyx,
 )
 from . import phase_encode
@@ -128,6 +132,10 @@ from .phase_encode import (
 )
 from . import contract
 from . import tabulate
+from .tabulate import (
+    label_geometry_moments_3d,
+    segmented_label_means_2d,
+)
 from . import viz
 from .viz import (
     render_input_pair_figure,
@@ -392,7 +400,7 @@ from .liouville import liouville_determinant, determinant_summary
 syngs = syngs_registration
 affine_benchmark = evaluate_affine_benchmark
 
-__version__ = "6.61.1"
+__version__ = "6.62.0"
 
 
 
@@ -634,6 +642,12 @@ __all__ = [
     "smooth_all_frames",
     "crop_background",
     "deformation_gradient",
+    "edt_physical_3d",
+    "propagate_labels_geodesic_3d",
+    "geodesic_bipolar_arclength_3d",
+    "connected_components_3d",
+    "label_geometry_moments_3d",
+    "segmented_label_means_2d",
     "plan_safe_registration_crop",
     "polar_rotation_field",
     "polar_rotation_field_torch",

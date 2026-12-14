@@ -98,6 +98,14 @@ def _box_pool(x: torch.Tensor, window_size: int, count_include_pad: bool) -> tor
         )
     if window_size <= 1:
         return x.clone()
+    if x.dim() == 5 and x.device.type == "cpu" and x.dtype in (torch.float32, torch.float64) and not (
+        x.requires_grad and torch.is_grad_enabled()
+    ):
+        from ..._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            return _c.box_mean_3d(x, int(window_size), bool(count_include_pad))
     if x.dim() == 5 and x.dtype == torch.float32 and not (x.requires_grad and torch.is_grad_enabled()):
         from ..kernels import fused_box_mean_3d
 
@@ -121,6 +129,12 @@ class _DeterministicBoxMean(torch.autograd.Function):
             return g.clone(), None
         _, _, pad_ratios = _get_window_count_views(g.shape[2:], k, g.device, g.dtype)
         scaled = _scale_by_views_inplace(g.clone(), pad_ratios)
+        if scaled.dim() == 5 and scaled.device.type == "cpu" and scaled.dtype in (torch.float32, torch.float64):
+            from ..._aot import get_aot_ext
+
+            _c = get_aot_ext()
+            if _c is not None:
+                return _c.box_mean_3d(scaled, int(k), True), None
         if scaled.dim() == 5 and scaled.dtype == torch.float32:
             from ..kernels import fused_box_mean_3d
 
@@ -162,6 +176,20 @@ def _centered_moments_nd(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute ``(F_c, M_c, I_var, J_var, IJ_cov)`` using fused ``[2C]`` + ``[3C]`` separable box means
     below ``_FUSE_MAX_VOXELS``, falling back to per-channel passes on ultra-large unchunked volumes."""
+    if (
+        not differentiable
+        and window_size % 2 == 1
+        and window_size > 1
+        and I_w.dim() == 5
+        and I_w.device.type == "cpu"
+        and I_w.dtype in (torch.float32, torch.float64)
+        and I_w.numel() <= _FUSE_MAX_VOXELS
+    ):
+        from ..._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            return _c.lncc_3d_moments_cpu(I_w, J_w, int(window_size))
     pool = box_mean_nd if differentiable else (lambda t, k: _box_pool(t, k, count_include_pad=False))
     c = I_w.shape[1]
     if I_w.numel() <= _FUSE_MAX_VOXELS:

@@ -1809,6 +1809,49 @@ def polar_rotation_field_torch(
     orig_device = F.device if is_torch_input else None
     orig_dtype = F.dtype if is_torch_input else None
 
+    from ._aot import get_aot_ext
+
+    _c = get_aot_ext()
+    if _c is not None and (F.shape[-2:] == (3, 3) if hasattr(F, "shape") else np.asarray(F).shape[-2:] == (3, 3)):
+        dev = torch.device(device)
+        if dtype is not None:
+            compute_dtype = dtype
+        elif dev.type == "mps":
+            compute_dtype = torch.float32
+        elif is_torch_input and orig_dtype in (torch.float32, torch.float64):
+            compute_dtype = orig_dtype
+        else:
+            compute_dtype = torch.float64
+
+        if is_torch_input:
+            f_in = F.detach()
+            orig_shape = tuple(f_in.shape)
+            f_flat = f_in.reshape(-1, 3, 3)
+            n = int(f_flat.shape[0])
+            out_flat = torch.empty((n, 3, 3), device=orig_device, dtype=orig_dtype if orig_dtype is not None else compute_dtype)
+            for start in range(0, n, chunk_size):
+                end = min(start + chunk_size, n)
+                chunk = f_flat[start:end].to(device=dev, dtype=torch.float32 if dev.type == "mps" else compute_dtype)
+                r_chunk = _c.polar_decomp_3x3(chunk)
+                out_flat[start:end] = r_chunk.to(device=orig_device, dtype=out_flat.dtype)
+            return out_flat.reshape(orig_shape)
+
+        f_np = np.asarray(F)
+        orig_shape = f_np.shape
+        f_flat_np = f_np.reshape(-1, 3, 3)
+        n = int(f_flat_np.shape[0])
+        out_np = np.empty((n, 3, 3), dtype=np.float32 if compute_dtype == torch.float32 else np.float64)
+        for start in range(0, n, chunk_size):
+            end = min(start + chunk_size, n)
+            chunk = torch.as_tensor(
+                f_flat_np[start:end],
+                device=dev,
+                dtype=torch.float32 if dev.type == "mps" else compute_dtype,
+            )
+            r_chunk = _c.polar_decomp_3x3(chunk)
+            out_np[start:end] = r_chunk.detach().cpu().numpy()
+        return out_np.reshape(orig_shape)
+
     F_np = F.detach().cpu().numpy() if is_torch_input else np.asarray(F)
     orig_shape = F_np.shape
     dim = orig_shape[-1]
@@ -3074,3 +3117,484 @@ def uncrop_displacement_tensor_zyx(
     sl_dst = (slice(None), *[slice(st_zyx[d], st_zyx[d] + crop_zyx[d]) for d in range(dim)], slice(None))
     out[sl_dst] = u_src
     return out.cpu().numpy() if is_np else out
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# AOT Physical-Space 3D Parabolic EDT, Geodesic Wavefront, Bipolar Dijkstra & CC3D
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class _DefaultSpacing3D(tuple):
+    """Sentinel default spacing ``(1.0, 1.0, 1.0)`` allowing automatic ``ANTsImage.spacing`` detection."""
+
+
+_DEFAULT_SPACING_3D = _DefaultSpacing3D((1.0, 1.0, 1.0))
+
+
+def _is_ants_image(obj: Any) -> bool:
+    return ants is not None and isinstance(obj, ants.ANTsImage)
+
+
+def edt_physical_3d(
+    mask_or_seeds: Any,
+    spacing: tuple[float, float, float] | Any = _DEFAULT_SPACING_3D,
+    *,
+    return_distances: bool = True,
+    return_indices: bool = False,
+    return_linear_indices: bool = False,
+    propagate_values: Any = None,
+    signed: bool = False,
+    device: Any = None,
+) -> Any:
+    """Exact ``O(N)`` 3-pass Felzenszwalb & Huttenlocher (2012) physical-space 3D Euclidean
+    distance transform, nearest-seed linear index, value propagation, and signed boundary distance.
+
+    When ``signed=False`` (default), matches ``scipy.ndimage.distance_transform_edt(mask, sampling=spacing)``:
+    zero-valued voxels are target seeds (distance ``0.0``) and non-zero voxels receive exact physical
+    distance in mm to the nearest zero voxel. When ``signed=True``, ``fg = mask_or_seeds > 0`` is
+    evaluated on both exterior (``~fg``) and 1-voxel zero-padded interior (``fg``) to match
+    ``signed_distance_mm`` (``-d_in`` inside, ``+d_out`` outside).
+
+    When ``mask_or_seeds`` is an ``ants.ANTsImage``, ``image.spacing`` is used automatically (unless
+    ``spacing`` is explicitly supplied) and distance / propagated image outputs preserve
+    ``origin``, ``spacing``, and ``direction`` via ``ants.copy_image_info``.
+    """
+    if not return_distances and not return_indices and not return_linear_indices and propagate_values is None:
+        raise ValueError(
+            "edt_physical_3d: at least one of return_distances, return_indices, "
+            "return_linear_indices, or propagate_values must be requested"
+        )
+    if torch is None:
+        raise ImportError("edt_physical_3d requires PyTorch.")
+
+    is_ants = _is_ants_image(mask_or_seeds)
+    is_torch = isinstance(mask_or_seeds, torch.Tensor)
+
+    if is_ants:
+        eff_sp = tuple(float(s) for s in (mask_or_seeds.spacing if spacing is _DEFAULT_SPACING_3D else spacing))
+        raw_np = mask_or_seeds.view() if hasattr(mask_or_seeds, "view") else mask_or_seeds.numpy()
+        dev = torch.device(device) if device is not None else torch.device("cpu")
+        mask_t = torch.as_tensor(np.ascontiguousarray(raw_np), device=dev)
+        want_f64 = raw_np.dtype == np.float64 and dev.type != "mps"
+    elif is_torch:
+        eff_sp = tuple(float(s) for s in spacing)
+        dev = torch.device(device) if device is not None else mask_or_seeds.device
+        mask_t = mask_or_seeds.detach().to(device=dev).contiguous()
+        want_f64 = mask_t.dtype == torch.float64 and dev.type != "mps"
+    else:
+        eff_sp = tuple(float(s) for s in spacing)
+        raw_np = np.asarray(mask_or_seeds)
+        dev = torch.device(device) if device is not None else torch.device("cpu")
+        mask_t = torch.as_tensor(np.ascontiguousarray(raw_np), device=dev)
+        want_f64 = raw_np.dtype == np.float64 and dev.type != "mps"
+
+    if mask_t.ndim != 3:
+        raise ValueError(f"edt_physical_3d expects a 3D volume, got shape {tuple(mask_t.shape)}")
+    if len(eff_sp) != 3:
+        raise ValueError(f"edt_physical_3d expects 3 spacing values, got {eff_sp!r}")
+
+    sx, sy, sz = float(eff_sp[0]), float(eff_sp[1]), float(eff_sp[2])
+    need_lin = bool(return_indices or return_linear_indices or (propagate_values is not None))
+
+    from ._aot import get_aot_ext
+
+    _c = get_aot_ext()
+    if _c is not None:
+        if signed:
+            fg = mask_t > 0
+            if not bool(fg.any().item()):
+                dist_t = torch.zeros(
+                    mask_t.shape,
+                    dtype=torch.float64 if want_f64 else torch.float32,
+                    device=dev,
+                )
+                lin_t = (
+                    torch.arange(mask_t.numel(), dtype=torch.int32, device=dev).reshape(mask_t.shape)
+                    if need_lin
+                    else torch.empty(0, dtype=torch.int32, device=dev)
+                )
+            else:
+                d_out, lin_out = _c.edt_3d(~fg, sx, sy, sz, True, need_lin, False, want_f64)
+                d_in, _ = _c.edt_3d(fg, sx, sy, sz, True, False, True, want_f64)
+                dist_t = torch.where(fg, -d_in, d_out)
+                lin_t = lin_out
+        else:
+            dist_t, lin_t = _c.edt_3d(
+                mask_t, sx, sy, sz, bool(return_distances), need_lin, False, want_f64
+            )
+    else:
+        from scipy import ndimage as ndi
+
+        m_np = mask_t.detach().cpu().numpy()
+        if signed:
+            fg_np = m_np > 0
+            if not np.any(fg_np):
+                d_np = np.zeros(m_np.shape, dtype=np.float64 if want_f64 else np.float32)
+                idx_np = np.indices(m_np.shape, dtype=np.int32) if need_lin else None
+            else:
+                if need_lin:
+                    d_out_np, idx_np = ndi.distance_transform_edt(~fg_np, sampling=eff_sp, return_indices=True)
+                else:
+                    d_out_np = ndi.distance_transform_edt(~fg_np, sampling=eff_sp)
+                    idx_np = None
+                d_in_np = ndi.distance_transform_edt(
+                    np.pad(fg_np, 1, mode="constant", constant_values=False),
+                    sampling=eff_sp,
+                )[1:-1, 1:-1, 1:-1]
+                d_np = np.where(fg_np, -d_in_np, d_out_np).astype(np.float64 if want_f64 else np.float32)
+        else:
+            if need_lin and return_distances:
+                d_np, idx_np = ndi.distance_transform_edt(m_np, sampling=eff_sp, return_indices=True)
+            elif need_lin:
+                idx_np = ndi.distance_transform_edt(
+                    m_np, sampling=eff_sp, return_distances=False, return_indices=True
+                )
+                d_np = None
+            else:
+                d_np = ndi.distance_transform_edt(m_np, sampling=eff_sp)
+                idx_np = None
+            if d_np is not None:
+                d_np = d_np.astype(np.float64 if want_f64 else np.float32)
+        dist_t = torch.as_tensor(d_np, device=dev) if d_np is not None else torch.empty(0, device=dev)
+        if idx_np is not None:
+            n1, n2 = m_np.shape[1], m_np.shape[2]
+            lin_np = ((idx_np[0].astype(np.int64) * n1 + idx_np[1].astype(np.int64)) * n2 + idx_np[2].astype(np.int64)).astype(np.int32)
+            lin_t = torch.as_tensor(lin_np, device=dev)
+        else:
+            lin_t = torch.empty(0, dtype=torch.int32, device=dev)
+
+    outputs: list[Any] = []
+    if return_distances:
+        if is_ants:
+            d_arr = dist_t.detach().cpu().numpy().astype(np.float32, copy=False)
+            outputs.append(ants.copy_image_info(mask_or_seeds, ants.from_numpy(d_arr)))
+        elif is_torch:
+            outputs.append(dist_t)
+        else:
+            outputs.append(dist_t.detach().cpu().numpy())
+
+    if return_indices:
+        n1, n2 = int(mask_t.shape[1]), int(mask_t.shape[2])
+        lin_i64 = lin_t.to(torch.int64)
+        iz = torch.remainder(lin_i64, n2)
+        rem = torch.div(lin_i64, n2, rounding_mode="floor")
+        iy = torch.remainder(rem, n1)
+        ix = torch.div(rem, n1, rounding_mode="floor")
+        idx_3 = torch.stack([ix, iy, iz], dim=0).to(torch.int32)
+        outputs.append(idx_3 if is_torch else idx_3.detach().cpu().numpy())
+
+    if return_linear_indices:
+        outputs.append(lin_t if is_torch else lin_t.detach().cpu().numpy())
+
+    if propagate_values is not None:
+        pv_ants = _is_ants_image(propagate_values)
+        if pv_ants:
+            pv_np = propagate_values.view() if hasattr(propagate_values, "view") else propagate_values.numpy()
+            pv_t = torch.as_tensor(np.ascontiguousarray(pv_np), device=lin_t.device)
+        elif isinstance(propagate_values, torch.Tensor):
+            pv_t = propagate_values.detach().to(device=lin_t.device).contiguous()
+        else:
+            pv_t = torch.as_tensor(np.ascontiguousarray(propagate_values), device=lin_t.device)
+
+        if pv_t.shape != mask_t.shape:
+            raise ValueError(
+                f"edt_physical_3d: propagate_values shape {tuple(pv_t.shape)} != mask shape {tuple(mask_t.shape)}"
+            )
+
+        if _c is not None:
+            prop_t = _c.gather_by_linear_index(pv_t, lin_t)
+        else:
+            safe_idx = lin_t.reshape(-1).to(torch.int64).clamp(0, pv_t.numel() - 1)
+            prop_t = pv_t.reshape(-1)[safe_idx].reshape(mask_t.shape)
+            prop_t = torch.where(lin_t >= 0, prop_t, torch.zeros_like(prop_t))
+
+        if pv_ants or is_ants:
+            ref_img = propagate_values if pv_ants else mask_or_seeds
+            p_np = prop_t.detach().cpu().numpy()
+            if p_np.dtype not in (np.float32, np.float64, np.uint32, np.uint8):
+                p_np = p_np.astype(np.float32)
+            outputs.append(ants.copy_image_info(ref_img, ants.from_numpy(p_np)))
+        elif isinstance(propagate_values, torch.Tensor) or is_torch:
+            outputs.append(prop_t)
+        else:
+            outputs.append(prop_t.detach().cpu().numpy())
+
+    return outputs[0] if len(outputs) == 1 else tuple(outputs)
+
+
+def propagate_labels_geodesic_3d(
+    domain_mask: Any,
+    seed_labels: Any,
+    spacing: tuple[float, float, float] | Any = _DEFAULT_SPACING_3D,
+    *,
+    max_dist_mm: float | None = None,
+    direction: Any = None,
+) -> Any:
+    """Propagate integer ``seed_labels > 0`` strictly inside ``domain_mask > 0`` via a 26-neighbor
+    physical-space geodesic wavefront (preventing Euclidean Voronoi shortcuts across narrow gaps).
+
+    Drop-in replacement for ``ants.iMath(..., 'PropagateLabelsThroughMask', ...)``. Preserves
+    ``origin``, ``spacing``, and ``direction`` when given an ``ants.ANTsImage``.
+    """
+    if torch is None:
+        raise ImportError("propagate_labels_geodesic_3d requires PyTorch.")
+
+    dom_ants = _is_ants_image(domain_mask)
+    seed_ants = _is_ants_image(seed_labels)
+    ref_img = seed_labels if seed_ants else (domain_mask if dom_ants else None)
+    is_torch = isinstance(domain_mask, torch.Tensor) or isinstance(seed_labels, torch.Tensor)
+
+    if ref_img is not None and spacing is _DEFAULT_SPACING_3D:
+        eff_sp = tuple(float(s) for s in ref_img.spacing)
+    else:
+        eff_sp = tuple(float(s) for s in spacing)
+
+    if direction is not None:
+        dir_np = np.asarray(direction, dtype=np.float64).reshape(3, 3)
+    elif ref_img is not None:
+        dir_np = np.asarray(ref_img.direction, dtype=np.float64).reshape(3, 3)
+    else:
+        dir_np = np.eye(3, dtype=np.float64)
+
+    dom_np = _to_numpy(domain_mask)
+    seed_np = _to_numpy(seed_labels)
+    if dom_np.ndim != 3 or seed_np.shape != dom_np.shape:
+        raise ValueError(
+            f"propagate_labels_geodesic_3d expects matching 3D shapes, got {dom_np.shape} and {seed_np.shape}"
+        )
+
+    dom_t = torch.as_tensor(np.ascontiguousarray(dom_np > 0, dtype=np.uint8))
+    seed_t = torch.as_tensor(np.ascontiguousarray(seed_np, dtype=np.int32))
+    dir_t = torch.as_tensor(np.ascontiguousarray(dir_np, dtype=np.float64))
+    max_d = float(max_dist_mm) if max_dist_mm is not None else -1.0
+
+    from ._aot import get_aot_ext
+
+    _c = get_aot_ext()
+    if _c is not None:
+        out_t = _c.propagate_labels_geodesic_3d_cpu(
+            dom_t, seed_t, float(eff_sp[0]), float(eff_sp[1]), float(eff_sp[2]), dir_t, max_d
+        )
+    else:
+        import heapq
+
+        n0, n1, n2 = dom_np.shape
+        dom_b = dom_np > 0
+        out_np = np.where(dom_b & (seed_np > 0), seed_np.astype(np.int32), 0)
+        dist = np.where(out_np > 0, 0.0, np.inf)
+        m_mat = dir_np @ np.diag(eff_sp)
+        nbs = []
+        for dx in (-1, 0, 1):
+          for dy in (-1, 0, 1):
+            for dz in (-1, 0, 1):
+              if dx == 0 and dy == 0 and dz == 0:
+                continue
+              nbs.append((dx, dy, dz, float(np.linalg.norm(m_mat @ np.array([dx, dy, dz])))))
+        heap: list[tuple[float, int, int, int, int]] = []
+        for ix, iy, iz in np.argwhere(out_np > 0):
+            heap.append((0.0, int(out_np[ix, iy, iz]), int(ix), int(iy), int(iz)))
+        heapq.heapify(heap)
+        cap = float("inf") if max_d <= 0.0 else max_d
+        while heap:
+            d_u, l_u, ux, uy, uz = heapq.heappop(heap)
+            if d_u > dist[ux, uy, uz] + 1e-7:
+                continue
+            for dx, dy, dz, w in nbs:
+                vx, vy, vz = ux + dx, uy + dy, uz + dz
+                if 0 <= vx < n0 and 0 <= vy < n1 and 0 <= vz < n2 and dom_b[vx, vy, vz]:
+                    nd = d_u + w
+                    if nd <= cap and (
+                        nd < dist[vx, vy, vz] - 1e-7
+                        or (abs(nd - dist[vx, vy, vz]) <= 1e-7 and l_u < out_np[vx, vy, vz])
+                    ):
+                        dist[vx, vy, vz] = nd
+                        out_np[vx, vy, vz] = l_u
+                        heapq.heappush(heap, (nd, l_u, vx, vy, vz))
+        out_t = torch.from_numpy(out_np)
+
+    if ref_img is not None:
+        return ants.copy_image_info(ref_img, ants.from_numpy(out_t.numpy().astype(np.uint32)))
+    if is_torch:
+        dev = domain_mask.device if isinstance(domain_mask, torch.Tensor) else seed_labels.device
+        return out_t.to(device=dev)
+    return out_t.numpy()
+
+
+def geodesic_bipolar_arclength_3d(
+    mask_image_or_arr: Any,
+    spacing: tuple[float, float, float] | Any = _DEFAULT_SPACING_3D,
+    direction: Any = None,
+    origin: Any = None,
+) -> Any:
+    """Grid-direct zero-CSR 26-neighbor physical bipolar geodesic arclength ``s in [0, 1]``.
+
+    Finds the largest 26-connected foreground component ``LCC``, locates its anterior LPS pole
+    ``seed0 = argmin_{u in LCC} y_LPS(u)``, runs three 26-neighbor physical Dijkstra passes
+    (``seed0 -> pole_b -> pole_a -> all``, orienting ``y_LPS(pole_a) <= y_LPS(pole_b)``), evaluates
+    ``s = d_a / max(d_a + d_b, 1e-6)``, and assigns disconnected islands to their exact physical
+    LPS nearest neighbor on ``LCC``.
+    """
+    if torch is None:
+        raise ImportError("geodesic_bipolar_arclength_3d requires PyTorch.")
+
+    is_ants = _is_ants_image(mask_image_or_arr)
+    is_torch = isinstance(mask_image_or_arr, torch.Tensor)
+
+    if is_ants:
+        eff_sp = tuple(
+            float(s) for s in (mask_image_or_arr.spacing if spacing is _DEFAULT_SPACING_3D else spacing)
+        )
+        eff_dir = (
+            np.asarray(mask_image_or_arr.direction, dtype=np.float64).reshape(3, 3)
+            if direction is None
+            else np.asarray(direction, dtype=np.float64).reshape(3, 3)
+        )
+        eff_orig = (
+            np.asarray(mask_image_or_arr.origin, dtype=np.float64).reshape(3)
+            if origin is None
+            else np.asarray(origin, dtype=np.float64).reshape(3)
+        )
+        arr_np = mask_image_or_arr.view() if hasattr(mask_image_or_arr, "view") else mask_image_or_arr.numpy()
+    else:
+        eff_sp = tuple(float(s) for s in spacing)
+        eff_dir = (
+            np.eye(3, dtype=np.float64)
+            if direction is None
+            else np.asarray(direction, dtype=np.float64).reshape(3, 3)
+        )
+        eff_orig = (
+            np.zeros(3, dtype=np.float64)
+            if origin is None
+            else np.asarray(origin, dtype=np.float64).reshape(3)
+        )
+        arr_np = _to_numpy(mask_image_or_arr)
+
+    if arr_np.ndim != 3:
+        raise ValueError(f"geodesic_bipolar_arclength_3d expects a 3D mask, got shape {arr_np.shape}")
+    fg = arr_np > 0
+    if not np.any(fg):
+        raise ValueError("mask_image has no foreground voxels.")
+
+    from ._aot import get_aot_ext
+
+    _c = get_aot_ext()
+    if _c is not None:
+        mask_t = torch.as_tensor(np.ascontiguousarray(fg, dtype=np.uint8))
+        orig_t = torch.as_tensor(np.ascontiguousarray(eff_orig, dtype=np.float64))
+        dir_t = torch.as_tensor(np.ascontiguousarray(eff_dir, dtype=np.float64))
+        s_t = _c.geodesic_bipolar_arclength_3d_cpu(
+            mask_t, float(eff_sp[0]), float(eff_sp[1]), float(eff_sp[2]), orig_t, dir_t
+        )
+        s_arr = s_t.numpy()
+    else:
+        from scipy.spatial import cKDTree
+        from scipy.sparse import coo_matrix
+        from scipy.sparse.csgraph import connected_components, dijkstra
+
+        idx = np.argwhere(fg)
+        n = len(idx)
+        m_mat = eff_dir @ np.diag(eff_sp)
+        pts = idx.astype(np.float64) @ m_mat.T + eff_orig[None, :]
+        vid = np.full(fg.shape, -1, dtype=np.int32)
+        vid[fg] = np.arange(n, dtype=np.int32)
+        rows_u, cols_u, dists_u = [], [], []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    if (dx, dy, dz) <= (0, 0, 0):
+                        continue
+                    w = float(np.linalg.norm(m_mat @ np.array([dx, dy, dz], dtype=np.float64)))
+                    sx0, sx1 = max(0, -dx), fg.shape[0] - max(0, dx)
+                    sy0, sy1 = max(0, -dy), fg.shape[1] - max(0, dy)
+                    sz0, sz1 = max(0, -dz), fg.shape[2] - max(0, dz)
+                    a = vid[sx0:sx1, sy0:sy1, sz0:sz1]
+                    b = vid[sx0 + dx : sx1 + dx, sy0 + dy : sy1 + dy, sz0 + dz : sz1 + dz]
+                    m = (a >= 0) & (b >= 0)
+                    if np.any(m):
+                        rows_u.append(a[m])
+                        cols_u.append(b[m])
+                        dists_u.append(np.full(int(m.sum()), w, dtype=np.float32))
+        s = np.zeros(n, dtype=np.float64)
+        if rows_u:
+            r_half = np.concatenate(rows_u)
+            c_half = np.concatenate(cols_u)
+            d_half = np.concatenate(dists_u)
+            g = coo_matrix(
+                (
+                    np.concatenate([d_half, d_half]),
+                    (np.concatenate([r_half, c_half]), np.concatenate([c_half, r_half])),
+                ),
+                shape=(n, n),
+            ).tocsr()
+            _, comp_labels = connected_components(g, directed=False)
+            lcc_id = int(np.argmax(np.bincount(comp_labels)))
+            lcc_idx = np.flatnonzero(comp_labels == lcc_id)
+            seed0 = int(lcc_idx[int(np.argmin(pts[lcc_idx, 1]))])
+            d0 = dijkstra(g, directed=False, indices=seed0)
+            pole_b = int(np.argmax(np.where(np.isfinite(d0), d0, -1.0)))
+            db0 = dijkstra(g, directed=False, indices=pole_b)
+            pole_a = int(np.argmax(np.where(np.isfinite(db0), db0, -1.0)))
+            if pts[pole_a, 1] > pts[pole_b, 1]:
+                pole_a, pole_b = pole_b, pole_a
+                d_a = db0
+                d_b = dijkstra(g, directed=False, indices=pole_b)
+            else:
+                d_a = dijkstra(g, directed=False, indices=pole_a)
+                d_b = db0
+            fin = np.isfinite(d_a) & np.isfinite(d_b)
+            if np.any(fin):
+                s[fin] = d_a[fin] / np.maximum(d_a[fin] + d_b[fin], 1e-6)
+                if not np.all(fin):
+                    _, nn = cKDTree(pts[fin]).query(pts[~fin])
+                    s[~fin] = s[fin][nn]
+        s_arr = np.zeros(fg.shape, dtype=np.float32)
+        s_arr[fg] = s.astype(np.float32)
+
+    if is_ants:
+        return ants.copy_image_info(mask_image_or_arr, ants.from_numpy(s_arr))
+    if is_torch:
+        return torch.as_tensor(s_arr, device=mask_image_or_arr.device)
+    return s_arr
+
+
+def connected_components_3d(
+    mask: Any,
+    connectivity: int = 26,
+) -> tuple[Any, int]:
+    """Fast 3D 6/18/26-connected components labeling in canonical raster scan order.
+
+    Returns ``(labels, num_components)``, preserving ``ants.ANTsImage`` headers or ``torch.Tensor``
+    devices when supplied.
+    """
+    if connectivity not in (6, 18, 26):
+        raise ValueError(f"connected_components_3d: connectivity must be 6, 18, or 26, got {connectivity}")
+    if torch is None:
+        raise ImportError("connected_components_3d requires PyTorch.")
+
+    is_ants = _is_ants_image(mask)
+    is_torch = isinstance(mask, torch.Tensor)
+    arr_np = (mask.view() if hasattr(mask, "view") else mask.numpy()) if is_ants else _to_numpy(mask)
+    if arr_np.ndim != 3:
+        raise ValueError(f"connected_components_3d expects a 3D mask, got shape {arr_np.shape}")
+
+    from ._aot import get_aot_ext
+
+    _c = get_aot_ext()
+    if _c is not None:
+        mask_t = torch.as_tensor(np.ascontiguousarray(arr_np > 0, dtype=np.uint8))
+        lbl_t, n_comp = _c.connected_components_3d_cpu(mask_t, int(connectivity))
+        lbl_np = lbl_t.numpy()
+        num_c = int(n_comp)
+    else:
+        from scipy import ndimage as ndi
+
+        rank = {6: 1, 18: 2, 26: 3}[int(connectivity)]
+        struct = ndi.generate_binary_structure(3, rank)
+        lbl_np, num_c = ndi.label(arr_np > 0, structure=struct)
+        lbl_np = lbl_np.astype(np.int32, copy=False)
+
+    if is_ants:
+        return ants.copy_image_info(mask, ants.from_numpy(lbl_np.astype(np.uint32))), num_c
+    if is_torch:
+        return torch.as_tensor(lbl_np, device=mask.device), num_c
+    return lbl_np, num_c

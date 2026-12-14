@@ -148,6 +148,25 @@ class CanonicalMattesMIFunction(torch.autograd.Function):
 
         ctx.save_for_backward(x, y, fixed_weights)
 
+        if x.device.type == "cpu":
+            from ..._aot import get_aot_ext
+
+            _c = get_aot_ext()
+            if _c is not None:
+                loss, ratio, total_sum = _c.mattes_mi_parzen_fwd_cpu(
+                    x,
+                    y,
+                    fixed_weights,
+                    int(num_bins),
+                    float(min_val),
+                    float(max_val),
+                    float(pad),
+                    int(chunk_size),
+                )
+                ctx.ratio = ratio
+                ctx.total_sum = total_sum
+                return loss
+
         work_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
         H = torch.zeros(num_bins, num_bins, device=x.device, dtype=work_dtype)
 
@@ -202,6 +221,36 @@ class CanonicalMattesMIFunction(torch.autograd.Function):
 
         need_x = ctx.needs_input_grad[0]
         need_y = ctx.needs_input_grad[1]
+
+        if x.device.type == "cpu":
+            from ..._aot import get_aot_ext
+
+            _c = get_aot_ext()
+            if _c is not None:
+                gx, gy = _c.mattes_mi_parzen_bwd_cpu(
+                    grad_output,
+                    x,
+                    y,
+                    fixed_weights,
+                    ratio,
+                    total_sum,
+                    int(num_bins),
+                    float(min_val),
+                    float(max_val),
+                    float(pad),
+                    bool(need_x),
+                    bool(need_y),
+                )
+                return (
+                    gx.reshape(x.shape) if need_x else None,
+                    gy.reshape(y.shape) if need_y else None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
 
         if need_x:
             grad_x = torch.empty(N, device=x.device, dtype=x.dtype)
@@ -266,6 +315,24 @@ class BatchedMattesMIFunction(torch.autograd.Function):
         ctx.N = N
         ctx.save_for_backward(x_batch, fixed_weights)
 
+        if x_batch.device.type == "cpu":
+            from ..._aot import get_aot_ext
+
+            _c = get_aot_ext()
+            if _c is not None:
+                losses, ratio, total_sum = _c.batched_mattes_mi_parzen_fwd_cpu(
+                    x_batch,
+                    fixed_weights,
+                    int(num_bins),
+                    float(min_val),
+                    float(max_val),
+                    float(pad),
+                    int(chunk_size),
+                )
+                ctx.ratio = ratio
+                ctx.total_sum = total_sum
+                return losses
+
         work_dtype = torch.float64 if x_batch.dtype == torch.float64 else torch.float32
         H = torch.zeros((M_sz, num_bins, num_bins), device=x_batch.device, dtype=work_dtype)
 
@@ -307,6 +374,24 @@ class BatchedMattesMIFunction(torch.autograd.Function):
 
         if not ctx.needs_input_grad[0]:
             return None, None, None, None, None, None, None
+
+        if x_batch.device.type == "cpu":
+            from ..._aot import get_aot_ext
+
+            _c = get_aot_ext()
+            if _c is not None:
+                gx = _c.batched_mattes_mi_parzen_bwd_cpu(
+                    grad_output,
+                    x_batch,
+                    fixed_weights,
+                    ratio,
+                    total_sum,
+                    int(num_bins),
+                    float(min_val),
+                    float(max_val),
+                    float(pad),
+                )
+                return gx, None, None, None, None, None, None
 
         work_dtype = torch.float64 if x_batch.dtype == torch.float64 else torch.float32
         M_mat = (-(1.0 + torch.log(torch.clamp(ratio, min=1e-12))) / total_sum) * grad_output.to(work_dtype).view(

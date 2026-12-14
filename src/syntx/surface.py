@@ -164,7 +164,12 @@ def generate_surface_channels(
 
         if mode == 'distance_potential':
             # Euclidean distance from class k
-            d = ndi.distance_transform_edt(~mask_k, sampling=sp)
+            if c_arr.ndim == 3:
+                from .spatial import edt_physical_3d
+
+                d = edt_physical_3d(~mask_k, spacing=sp)
+            else:
+                d = ndi.distance_transform_edt(~mask_k, sampling=sp)
             pot = np.exp(-d / float(tau)).astype(np.float32)
             channels.append(ants.copy_image_info(class_image, ants.from_numpy(pot)))
 

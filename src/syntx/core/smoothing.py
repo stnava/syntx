@@ -246,6 +246,54 @@ def _shifted_slice_blur_1d_inplace(
     return acc
 
 
+class _AOTSeparableGaussian3D(torch.autograd.Function):
+    """Exact AOT separable 3D Gaussian filter with zero-saved-activation adjoint backward."""
+
+    @staticmethod
+    def forward(ctx, grid: torch.Tensor, kz, ky, kx, channels_last: bool, mode_code: int) -> torch.Tensor:
+        from .._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        assert _c is not None
+        ctx.kz = kz
+        ctx.ky = ky
+        ctx.kx = kx
+        ctx.channels_last = bool(channels_last)
+        ctx.mode_code = int(mode_code)
+        return _c.separable_gaussian_3d_fwd(grid, kz, ky, kx, bool(channels_last), int(mode_code))
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        from .._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        assert _c is not None
+        grad_in = _c.separable_gaussian_3d_bwd(
+            grad_out.contiguous(), ctx.kz, ctx.ky, ctx.kx, ctx.channels_last, ctx.mode_code
+        )
+        return grad_in, None, None, None, None, None
+
+
+def separable_gaussian_3d(
+    grid: torch.Tensor,
+    sigma,
+    spacing=None,
+    sigma_mode: str = 'voxel',
+    mode: str = 'replicate',
+    channels_last: bool = True,
+) -> torch.Tensor:
+    """3-D separable discrete Bessel-Gaussian filter routed through AOT ``syntx._C`` (forward + autograd)."""
+    return separable_gaussian_filter(
+        grid,
+        sigma,
+        spacing=spacing,
+        sigma_mode=sigma_mode,
+        mode=mode,
+        kernel_type='bessel',
+        channels_last=channels_last,
+    )
+
+
 def separable_gaussian_filter(
     grid: torch.Tensor,
     sigma,
@@ -310,6 +358,26 @@ def separable_gaussian_filter(
     _is_mps = hasattr(device, 'type') and device.type == 'mps'
 
     w_dtype = torch.float64 if dtype == torch.float64 else torch.float32
+
+    # AOT pre-compiled triple-backend (CPU SIMD + Metal MPSStream + CUDA) 3-D forward & autograd path:
+    if (
+        num_spatial == 3
+        and eff_mode in ('replicate', 'constant')
+        and dtype in (torch.float32, torch.float64)
+        and (not _is_mps or dtype == torch.float32)
+    ):
+        from .._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            k_dev = 'cpu' if device.type == 'cpu' else device
+            kz = get_cached_gaussian_kernel_1d(sigma_list[0], k_dev, dtype).view(-1) if sigma_list[0] > 0.0 else None
+            ky = get_cached_gaussian_kernel_1d(sigma_list[1], k_dev, dtype).view(-1) if sigma_list[1] > 0.0 else None
+            kx = get_cached_gaussian_kernel_1d(sigma_list[2], k_dev, dtype).view(-1) if sigma_list[2] > 0.0 else None
+            mode_code = 0 if eff_mode == 'replicate' else 1
+            if need_grad:
+                return _AOTSeparableGaussian3D.apply(grid, kz, ky, kx, bool(channels_last), mode_code)
+            return _c.separable_gaussian_3d_fwd(grid, kz, ky, kx, bool(channels_last), mode_code)
 
     # Fast GPU (MPS MSL & CUDA NVRTC) zero-transpose 3-D path:
     # convolves strided z, y, x directly in-place on the native layout (zero movedim/permute/F.pad).

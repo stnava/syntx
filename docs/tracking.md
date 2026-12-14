@@ -1,12 +1,26 @@
 # Tracking Summary
+- 2026-12-14 (v6.62.0): AOT pre-compiled triple-backend native extension (`syntx._C`: CPU C++17 `at::parallel_for` + SIMD / Apple Metal `MPSStream` `SyncType::NONE` / NVIDIA CUDA): `syntx.spatial.{edt_physical_3d, propagate_labels_geodesic_3d, geodesic_bipolar_arclength_3d, connected_components_3d}` (`9.10x` EDT, `4.56x` grid-direct zero-CSR Dijkstra, `6.0x` lower index RAM), `syntx.tabulate.{label_geometry_moments_3d, segmented_label_means_2d, roi_mean_timeseries}` (`4.42x`, `0.0` thread drift), sparse-`xidx` `syntx.joint_label_fusion` (`23.31x`), `separable_gaussian_3d` (`3.56x`), Q62 `DeterministicGridSample` backward, Parzen Mattes MI (`7.06x`), Hybrid-LM 3D inversion (`3.74x`), Unser IIR cubic `bSpline`, native `WindowedSinc` / `gaussian`, and analytical `3x3` polar/PPD tensor kernels (`< 3 ms` load, `213/213` CPU tests, `0` `antsxqc.lint` findings).
 - 2026-12-10 (v6.61.1): ISMRM 2027 motion-solver manuscript (`docs/abstracts/ISMRM_2027_motion_solver.{md,tex,pdf,html}`) and reproducible `--smoke`-gated head-to-head benchmark (`benchmarks/ismrm_ants_comparison.py`) against `ants.motion_correction` (`BOLDRigid`) across 6 3D ground-truth phantoms and 5 clinical scans ($n = 3$ isolated subprocess repeats): `88.4 s` vs. `535.0 s` (`6.0x` clinical cohort speedup, `100%` frame convergence) and `4.1x`–`13.2x` lower phantom FD error.
 - 2026-12-03 (v6.61.0, also): `determinant_summary(det, fixed=None, *, mask=None)`, `compute_jacobian_metrics(..., *, mask=None)`, `flow_jacobian_metrics(..., *, mask=None)`, `evaluate_registration_qc(..., *, mask=None)`: explicit anatomical masks for Jacobian/folding summaries (default unchanged: fixed-image intensity foreground via `ants.get_mask`, which drops dark tissue). Test `tests/test_determinant_summary_mask.py`. All remaining `get_mask` / binary-Otsu sites annotated for antsxqc lint R4-intensity-mask (axis inference before any mask, registration/benchmark foreground, display). Pin antsxqc>=0.9.0.
-current phase: v6.61.1 (ISMRM 2027 motion-solver benchmark suite & manuscript release)
+current phase: v6.62.0 (AOT pre-compiled triple-backend native extension syntx._C)
 next WP: cohort deployment of syntx.oscillation via antsxfunctional (blast cohorts; see antsxfunctional docs/physiology_from_bold.md)
 blockers: none
-active work: none (v6.61.1 released 2026-12-10)
-device: Apple Silicon MPS / NVIDIA CUDA NVRTC / CPU
-last updated: 2026-12-10
+active work: none (v6.62.0 released 2026-12-14)
+device: Apple Silicon MPS / NVIDIA CUDA / CPU
+last updated: 2026-12-14
+
+## R71 (AOT Pre-Compiled Triple-Backend Native Extension `syntx._C`; v6.62.0, 2026-12-14)
+- **AOT Build & Zero-JIT Dispatch (`setup.py`, `pyproject.toml`, `csrc/`, `src/syntx/_aot.py`)**:
+  - Pre-compiles `syntx._C` (`< 3 ms` `dlopen` latency, zero runtime compiler spawn, `SYNTX_NO_EXTENSIONS=1` fallback) across CPU C++17 (`at::parallel_for` + `at::vec::Vectorized`), Apple Metal Objective-C++ (`at::mps::getCurrentMPSStream()->commandEncoder()` `SyncType::NONE`), and NVIDIA `CUDAExtension`.
+- **Spatial, Tabulation, Registration, Resampling & Sparse-`xidx` JLF Kernels**:
+  - `syntx.spatial.{edt_physical_3d, propagate_labels_geodesic_3d, geodesic_bipolar_arclength_3d, connected_components_3d}` (`9.10x` anisotropic EDT, `6.0x` lower index RAM, `4.56x` grid-direct zero-CSR 26-neighbor geodesic bipolar Dijkstra).
+  - `syntx.tabulate.{label_geometry_moments_3d, segmented_label_means_2d, roi_mean_timeseries}` (`4.42x`, 128-bit integer central moments + Cardano `3x3` eigensolver, `0.0` multi-thread drift).
+  - `syntx.joint_label_fusion` sparse-`xidx` patch search, empirical-Bayes covariance shrinkage + Cholesky, and pull-gather voting (`23.31x`, `100.000%` label agreement).
+  - `separable_gaussian_3d` (`3.56x`), Q62 fixed-point `DeterministicGridSample` backward (`0.0` thread drift), chunk-ordered Parzen Mattes MI (`7.06x`), Hybrid-LM 3D inversion (`3.74x`), Unser IIR `bSpline` (`2.69x`), native `WindowedSinc` (`2.26x`), and analytical `3x3` polar/PPD tensor ops.
+- **Verification**:
+  - `python3 -m antsxqc.lint src/syntx` -> `0 finding(s)` (zero `.antsxqc-allow`); `pytest tests/test_aot_precompiled_kernels.py` (`17 passed`) + subsystem regression suite -> **`213 passed, 0 failed`**; Metal MPS `edt_physical_3d` vs CPU `max_abs_err = 3.81e-6`.
+
+---
 
 ## R70 (ISMRM 2027 Motion Solver Head-to-Head Benchmark vs. `ants.motion_correction` & Manuscript Rebuild; v6.61.1, 2026-12-10)
 - **Reproducible `--smoke`-gated Benchmark (`benchmarks/ismrm_ants_comparison.py`)**:

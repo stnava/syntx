@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "syntx"
-version = "6.61.1"
+version = "6.62.0"
 description = "Symmetric diffeomorphic and affine image registration methods in PyTorch and JAX"
 
 readme = "README.md"
@@ -46,6 +46,9 @@ test = [
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["syntx*"]
+
+[tool.setuptools.package-data]
+syntx = ["*.so", "*.pyd", "*.metallib"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

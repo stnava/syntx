@@ -393,16 +393,44 @@ def correlation_matrix_wide_from_timeseries(
     return pd.DataFrame(vals_2d, columns=col_names, copy=False)
 
 
-def _project_voxel_timeseries_to_rois(
-    fg_ts: np.ndarray,
-    fg_lbl: np.ndarray,
+def segmented_label_means_2d(
+    values_2d: Any,
+    labels_1d: Any,
 ) -> tuple[np.ndarray, list[int]]:
-    """Project ``(n_fg_voxels, n_timepoints)`` array onto sorted positive integer ROI IDs."""
+    """Multithreaded deterministic per-ROI mean reduction over ``(n_voxels, n_channels_or_time)``
+    and integer ``labels_1d`` ``(n_voxels,)`` (excluding labels ``<= 0``).
+
+    Returns ``(mean_roi, roi_ids)`` with ``mean_roi`` of shape ``(n_channels_or_time, n_rois)``
+    in ``float64`` and sorted positive ``roi_ids``, with ``0.0`` thread-count drift.
+    """
+    val_np = np.asarray(values_2d)
+    lbl_np = np.asarray(labels_1d)
+    if val_np.ndim != 2 or lbl_np.ndim != 1 or val_np.shape[0] != lbl_np.shape[0]:
+        raise ValueError(
+            f"segmented_label_means_2d expects (V, T) and (V,), got {val_np.shape} and {lbl_np.shape}"
+        )
+    n_t = int(val_np.shape[1])
+    if val_np.shape[0] == 0:
+        return np.zeros((n_t, 0), dtype=np.float64), []
+
+    if torch is not None:
+        from ._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            v_dt = np.float32 if val_np.dtype == np.float32 else np.float64
+            val_t = torch.from_numpy(np.ascontiguousarray(val_np, dtype=v_dt))
+            lbl_t = torch.from_numpy(np.ascontiguousarray(lbl_np, dtype=np.int64))
+            mean_t, ids_t = _c.segmented_label_means_2d_cpu(val_t, lbl_t)
+            return np.ascontiguousarray(mean_t.numpy(), dtype=np.float64), [int(v) for v in ids_t.tolist()]
+
+    pos = lbl_np > 0
+    if not np.any(pos):
+        return np.zeros((n_t, 0), dtype=np.float64), []
     from scipy.sparse import csr_matrix
 
-    n_t = int(fg_ts.shape[1])
-    if fg_lbl.size == 0:
-        return np.zeros((n_t, 0), dtype=np.float64), []
+    fg_lbl = lbl_np[pos].astype(np.int64, copy=False)
+    fg_ts = val_np[pos]
     u_pos, inv = np.unique(fg_lbl, return_inverse=True)
     roi_ids = [int(v) for v in u_pos]
     n_rois = len(roi_ids)
@@ -417,6 +445,14 @@ def _project_voxel_timeseries_to_rois(
     sums = proj.dot(ts_work).astype(np.float64)
     mean_roi = np.ascontiguousarray((sums / counts[:, None]).T, dtype=np.float64)
     return mean_roi, roi_ids
+
+
+def _project_voxel_timeseries_to_rois(
+    fg_ts: np.ndarray,
+    fg_lbl: np.ndarray,
+) -> tuple[np.ndarray, list[int]]:
+    """Project ``(n_fg_voxels, n_timepoints)`` array onto sorted positive integer ROI IDs."""
+    return segmented_label_means_2d(fg_ts, fg_lbl)
 
 
 def _as_readonly_array(img_or_arr: Any) -> np.ndarray:
@@ -517,6 +553,17 @@ def roi_mean_timeseries(timeseries_image: Any, roi_label_image: Any) -> tuple[np
                          f"(got e.g. {values[values != np.round(values)][:3].tolist()})")
 
     n_t = int(ts_arr.shape[-1])
+    if torch is not None:
+        from ._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            ts_dt = np.float32 if ts_arr.dtype == np.float32 else np.float64
+            ts_t = torch.from_numpy(np.ascontiguousarray(ts_arr, dtype=ts_dt))
+            lbl_t = torch.from_numpy(np.ascontiguousarray(label_arr, dtype=np.int64))
+            mean_t, ids_t = _c.roi_mean_timeseries_4d_cpu(ts_t, lbl_t)
+            return np.ascontiguousarray(mean_t.numpy(), dtype=np.float64), [int(v) for v in ids_t.tolist()]
+
     fg_mask = label_arr > 0
     if not np.any(fg_mask):
         return np.zeros((n_t, 0), dtype=np.float64), []
@@ -543,3 +590,215 @@ def correlation_matrix_wide_from_image(
     return correlation_matrix_wide_from_timeseries(
         mean_roi, roi_ids, prefix=prefix, device=device, label_names=label_names
     )
+
+
+_GEOM_COLUMNS = [
+    "VolumeInVoxels",
+    "VolumeInMillimeters",
+    "SurfaceAreaInMillimetersSquared",
+    "Eccentricity",
+    "Elongation",
+    "Roundness",
+    "Flatness",
+    "Centroid_x",
+    "Centroid_y",
+    "Centroid_z",
+    "AxesLength_x",
+    "AxesLength_y",
+    "AxesLength_z",
+    "BoundingBoxLower_x",
+    "BoundingBoxLower_y",
+    "BoundingBoxLower_z",
+    "BoundingBoxUpper_x",
+    "BoundingBoxUpper_y",
+    "BoundingBoxUpper_z",
+]
+
+
+def label_geometry_moments_3d(
+    label_image: Any,
+    scalar_images: Any = None,
+    *,
+    expected_labels: Sequence[int] | None = None,
+    spacing: Sequence[float] | None = None,
+    origin: Sequence[float] | None = None,
+    direction: Any = None,
+) -> pd.DataFrame:
+    """Single-pass ``O(N)`` multithreaded 3D label geometry, principal inertia moments, and
+    multi-channel companion scalar means.
+
+    Matches ``ants.label_geometry_measures`` physical LPS centroids, volumes, bounding boxes, and
+    second-moment shape descriptors (``AxesLength_x/y/z``, ``Flatness``, ``Elongation``,
+    ``Eccentricity``) plus physical face-area-weighted exposed surface area
+    (``SurfaceAreaInMillimetersSquared``) and simultaneous per-label means across any number of
+    companion scalar volumes in one memory sweep with ``0.0`` thread-count drift.
+
+    Parameters
+    ----------
+    label_image : ants.ANTsImage, np.ndarray, or torch.Tensor
+        3D integer label volume (labels ``<= 0`` treated as background).
+    scalar_images : ANTsImage, array, Sequence, or Mapping[str, Any], optional
+        - ``None``: geometry columns only.
+        - Single image/array: adds ``MeanIntensity``.
+        - ``Sequence`` of ``M`` images/arrays: adds ``ScalarMean_0 .. ScalarMean_{M-1}``.
+        - ``Mapping[str, image]``: adds one mean column per mapping key.
+    expected_labels : sequence of int, optional
+        If supplied, output rows follow ``expected_labels`` in exact order (absent labels receive
+        ``VolumeInVoxels=0``, ``VolumeInMillimeters=0.0``, ``SurfaceAreaInMillimetersSquared=0.0``,
+        and ``NaN`` for shape/centroid/scalar columns).
+    spacing, origin, direction : optional
+        Physical header overrides when ``label_image`` is a raw array or tensor.
+    """
+    is_ants = hasattr(label_image, "spacing") and hasattr(label_image, "origin") and hasattr(label_image, "direction")
+    lbl_arr = _as_readonly_array(label_image)
+    if lbl_arr.ndim != 3:
+        raise ValueError(f"label_geometry_moments_3d expects a 3D label volume, got shape {lbl_arr.shape}")
+
+    eff_sp = (
+        np.asarray(spacing, dtype=np.float64).reshape(3)
+        if spacing is not None
+        else (np.asarray(label_image.spacing[:3], dtype=np.float64) if is_ants else np.ones(3, dtype=np.float64))
+    )
+    eff_orig = (
+        np.asarray(origin, dtype=np.float64).reshape(3)
+        if origin is not None
+        else (np.asarray(label_image.origin[:3], dtype=np.float64) if is_ants else np.zeros(3, dtype=np.float64))
+    )
+    eff_dir = (
+        np.asarray(direction, dtype=np.float64).reshape(3, 3)
+        if direction is not None
+        else (np.asarray(label_image.direction, dtype=np.float64)[:3, :3] if is_ants else np.eye(3, dtype=np.float64))
+    )
+
+    scalar_names: list[str] = []
+    scalar_list: list[np.ndarray] = []
+    if scalar_images is not None:
+        if isinstance(scalar_images, Mapping):
+            for k, v in scalar_images.items():
+                scalar_names.append(str(k))
+                scalar_list.append(_as_readonly_array(v))
+        elif isinstance(scalar_images, (list, tuple)):
+            for idx, v in enumerate(scalar_images):
+                scalar_names.append(f"ScalarMean_{idx}")
+                scalar_list.append(_as_readonly_array(v))
+        else:
+            scalar_names.append("MeanIntensity")
+            scalar_list.append(_as_readonly_array(scalar_images))
+
+    for idx, s_arr in enumerate(scalar_list):
+        if s_arr.shape != lbl_arr.shape:
+            raise ValueError(
+                f"label_geometry_moments_3d: scalar image '{scalar_names[idx]}' shape {s_arr.shape} "
+                f"!= label shape {lbl_arr.shape}"
+            )
+
+    if torch is None:
+        raise ImportError("label_geometry_moments_3d requires PyTorch.")
+
+    from ._aot import get_aot_ext
+
+    _c = get_aot_ext()
+    if _c is not None:
+        transpose_f = bool(
+            lbl_arr.flags.f_contiguous
+            and not lbl_arr.flags.c_contiguous
+            and all(s.flags.f_contiguous and not s.flags.c_contiguous for s in scalar_list)
+        )
+        lbl_view = lbl_arr.T if transpose_f else np.ascontiguousarray(lbl_arr)
+        if lbl_view.dtype not in (np.uint8, np.int8, np.int16, np.uint16, np.int32, np.uint32, np.int64):
+            lbl_view = np.ascontiguousarray(lbl_view, dtype=np.int64)
+        lbl_t = torch.as_tensor(lbl_view)
+        sc_tensors = []
+        for s in scalar_list:
+            sv = s.T if transpose_f else np.ascontiguousarray(s)
+            if sv.dtype not in (np.float32, np.float64):
+                sv = np.ascontiguousarray(sv, dtype=np.float64)
+            sc_tensors.append(torch.as_tensor(sv))
+        sp_arg = eff_sp[::-1] if transpose_f else eff_sp
+        dir_arg = eff_dir[:, ::-1] if transpose_f else eff_dir
+        orig_t = torch.from_numpy(np.ascontiguousarray(eff_orig, dtype=np.float64))
+        sp_t = torch.from_numpy(np.ascontiguousarray(sp_arg, dtype=np.float64))
+        dir_t = torch.from_numpy(np.ascontiguousarray(dir_arg, dtype=np.float64))
+        ids_t, geom_t, sc_t = _c.label_geometry_moments_3d(lbl_t, sc_tensors, orig_t, sp_t, dir_t)
+        ids_np = ids_t.numpy()
+        geom_np = geom_t.numpy()
+        if transpose_f and geom_np.shape[0] > 0:
+            geom_np = geom_np.copy()
+            geom_np[:, [13, 15]] = geom_np[:, [15, 13]]
+            geom_np[:, [16, 18]] = geom_np[:, [18, 16]]
+        sc_np = sc_t.numpy()
+    else:
+        present = sorted(int(v) for v in np.unique(lbl_arr) if v > 0)
+        ids_np = np.asarray(present, dtype=np.int64)
+        geom_np = np.zeros((len(present), 19), dtype=np.float64)
+        sc_np = np.zeros((len(present), len(scalar_list)), dtype=np.float64)
+        m_mat = eff_dir @ np.diag(eff_sp)
+        vox_vol = abs(float(np.linalg.det(m_mat)))
+        area_x = float(np.linalg.norm(np.cross(m_mat[:, 1], m_mat[:, 2])))
+        area_y = float(np.linalg.norm(np.cross(m_mat[:, 2], m_mat[:, 0])))
+        area_z = float(np.linalg.norm(np.cross(m_mat[:, 0], m_mat[:, 1])))
+        for r_i, lid in enumerate(present):
+            msk = lbl_arr == lid
+            coords = np.argwhere(msk)
+            cnt = int(coords.shape[0])
+            vol_mm3 = cnt * vox_vol
+            p_pad = np.pad(msk, 1, mode="constant", constant_values=False)
+            ex = int(np.sum(msk & (~p_pad[:-2, 1:-1, 1:-1])) + np.sum(msk & (~p_pad[2:, 1:-1, 1:-1])))
+            ey = int(np.sum(msk & (~p_pad[1:-1, :-2, 1:-1])) + np.sum(msk & (~p_pad[1:-1, 2:, 1:-1])))
+            ez = int(np.sum(msk & (~p_pad[1:-1, 1:-1, :-2])) + np.sum(msk & (~p_pad[1:-1, 1:-1, 2:])))
+            surf = ex * area_x + ey * area_y + ez * area_z
+            rnd = (float(np.cbrt(36.0 * np.pi * vol_mm3 * vol_mm3)) / surf) if surf > 0.0 else 0.0
+            pts = coords.astype(np.float64) @ m_mat.T + eff_orig[None, :]
+            cent = pts.mean(axis=0)
+            centered = pts - cent[None, :]
+            cov = (centered.T @ centered) / float(cnt)
+            eigs = np.clip(np.linalg.eigvalsh(cov), 0.0, None)
+            l0, l1, l2 = float(eigs[0]), float(eigs[1]), float(eigs[2])
+            flat = float(np.sqrt(l1 / l0)) if l0 > 1e-15 else 0.0
+            elong = float(np.sqrt(l2 / l1)) if l1 > 1e-15 else 0.0
+            ecc = float(np.sqrt(max(0.0, 1.0 - (l1 * l1) / (l2 * l2)))) if l2 > 1e-15 else 0.0
+            lo = coords.min(axis=0)
+            hi = coords.max(axis=0)
+            geom_np[r_i] = [
+                cnt, vol_mm3, surf, ecc, elong, rnd, flat,
+                cent[0], cent[1], cent[2],
+                4.0 * np.sqrt(l0), 4.0 * np.sqrt(l1), 4.0 * np.sqrt(l2),
+                lo[0], lo[1], lo[2], hi[0], hi[1], hi[2],
+            ]
+            for m_i, s_arr in enumerate(scalar_list):
+                sc_np[r_i, m_i] = float(np.asarray(s_arr[msk], dtype=np.float64).mean())
+
+    def _build_df(ids_col: np.ndarray, g_mat: np.ndarray, s_mat: np.ndarray) -> pd.DataFrame:
+        data: dict[str, Any] = {"Label": ids_col.astype(np.int64)}
+        for c_i, cname in enumerate(_GEOM_COLUMNS):
+            col_v = g_mat[:, c_i]
+            if cname == "VolumeInVoxels" or cname.startswith("BoundingBox"):
+                if not np.isnan(col_v).any():
+                    data[cname] = col_v.astype(np.int64)
+                else:
+                    data[cname] = col_v
+            else:
+                data[cname] = col_v
+        for m_i, sname in enumerate(scalar_names):
+            data[sname] = s_mat[:, m_i]
+        return pd.DataFrame(data)
+
+    if expected_labels is None:
+        return _build_df(ids_np, geom_np, sc_np)
+
+    exp_ids = np.asarray([int(x) for x in expected_labels if int(x) > 0], dtype=np.int64)
+    row_lookup = {int(lid): idx for idx, lid in enumerate(ids_np.tolist())}
+    g_exp = np.full((len(exp_ids), 19), np.nan, dtype=np.float64)
+    g_exp[:, 0] = 0.0
+    g_exp[:, 1] = 0.0
+    g_exp[:, 2] = 0.0
+    s_exp = np.full((len(exp_ids), len(scalar_names)), np.nan, dtype=np.float64)
+    for out_i, lid in enumerate(exp_ids.tolist()):
+        src_i = row_lookup.get(int(lid))
+        if src_i is not None:
+            g_exp[out_i] = geom_np[src_i]
+            if scalar_names:
+                s_exp[out_i] = sc_np[src_i]
+    df_out = _build_df(exp_ids, g_exp, s_exp)
+    df_out["VolumeInVoxels"] = df_out["VolumeInVoxels"].astype(np.int64)
+    return df_out

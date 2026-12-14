@@ -343,6 +343,38 @@ def update_inverse_field_nd_hybrid_lm(
         )
         max_step_unit = (2.0 / float(max(max(spatial) - 1, 1))) * 2.0 * max(float(relaxation), 1e-3)
 
+    if (
+        dim == 3
+        and smoothing_sigma <= 0.0
+        and device.type == "cpu"
+        and dtype in (torch.float32, torch.float64)
+        and not (W_disp.requires_grad and torch.is_grad_enabled())
+    ):
+        from .._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            v_aot, st_used, conv_flag = _c.hybrid_lm_inverse_3d_cpu(
+                W_disp,
+                W_inv_disp,
+                X_base,
+                A_to_vox,
+                b_to_vox,
+                right_mat,
+                err_to_vox_scale,
+                int(steps),
+                float(relaxation),
+                float(damping_factor),
+                float(max_step_unit),
+                float(max_error_threshold),
+                float(mean_error_threshold),
+                bool(stationary_boundary),
+            )
+            if stats is not None:
+                stats["steps"] = int(st_used)
+                stats["converged"] = bool(conv_flag)
+            return torch.movedim(v_aot, -1, 1) if channels_first else v_aot
+
     def _eval_full_error(v_field: torch.Tensor) -> torch.Tensor:
         if use_physical:
             c_norm = physical_disp_to_normalized_fast(X_base, v_field, M_norm, b_norm)
@@ -1296,6 +1328,40 @@ def update_inverse_field_nd(
         inv_scale_vec3 = voxel_scale
 
     from .kernels import fused_inverse_fp_step_3d, fused_inverse_residual_3d, has_gpu_kernel_backend
+
+    if (
+        dim == 3
+        and smoothing_sigma <= 0.0
+        and device.type == "cpu"
+        and dtype in (torch.float32, torch.float64)
+        and not (W_disp.requires_grad and torch.is_grad_enabled())
+    ):
+        from .._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            ci_val = int(effective_check_interval) if effective_check_interval is not None else 0
+            ca_val = int(check_after) if check_after is not None else -1
+            v_aot, st_used, conv_flag = _c.fixed_point_invert_loop_3d_cpu(
+                W_disp,
+                W_inv_disp,
+                X_phys if use_physical else identity,
+                inv_scale_vec3,
+                M_norm if use_physical else None,
+                b_norm if use_physical else None,
+                bool(use_physical),
+                int(steps),
+                float(relaxation),
+                float(max_error_threshold),
+                float(mean_error_threshold),
+                ci_val,
+                ca_val,
+                bool(stationary_boundary),
+            )
+            if stats is not None:
+                stats["steps"] = int(st_used)
+                stats["converged"] = bool(conv_flag)
+            return torch.movedim(v_aot, -1, 1) if channels_first else v_aot
 
     use_gpu_fp3d = (
         dim == 3
