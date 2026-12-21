@@ -1883,4 +1883,75 @@ def test_rigid_trilinear_sample_points_3d_cuda_mps_twin_parity(monkeypatch):
             assert float((got - ref).abs().max().item()) < 2e-5
 
 
+def test_dilate_mask_l1_3d_cuda_mps_cpu_triple_parity(monkeypatch):
+    """Bitwise parity of 3-D L1-diamond binary dilation across host-compiled CUDA C++ twin,
+    live Apple Metal MPS, CPU AOT C++17, and pure-PyTorch reference for r in {1, 2, 3}."""
+    from syntx._aot import set_aot_enabled
+    from syntx.core.digital_diffeomorphism import _dilate_mask_nd
+
+    def _ref_dilate_cpu(mask: torch.Tensor, radius: int) -> torch.Tensor:
+        out = mask.clone()
+        for _ in range(radius):
+            cur = out
+            nxt = cur.clone()
+            for ax in range(1, 4):
+                n = cur.shape[ax]
+                if n <= 1:
+                    continue
+                sl_lo = [slice(None)] * 4
+                sl_hi = [slice(None)] * 4
+                sl_lo[ax] = slice(0, n - 1)
+                sl_hi[ax] = slice(1, n)
+                nxt[tuple(sl_lo)] = nxt[tuple(sl_lo)] | cur[tuple(sl_hi)]
+                nxt[tuple(sl_hi)] = nxt[tuple(sl_hi)] | cur[tuple(sl_lo)]
+            out = nxt
+        return out
+
+    gen = torch.Generator().manual_seed(20261221)
+    # Include boundary hits, corner hits, scattered interior points, and an empty batch item
+    m_b2 = torch.zeros((2, 19, 23, 27), dtype=torch.bool)
+    m_b2[0] = torch.rand((19, 23, 27), generator=gen) < 0.008
+    m_b2[0, 0, 0, 0] = True
+    m_b2[0, -1, -1, -1] = True
+    m_b2[0, 9, 0, 13] = True
+    # Batch item 1: all-zero empty mask (tests active z-slab skip & zero preservation)
+    m_b1 = m_b2[:1].clone()
+
+    for mask in (m_b1, m_b2):
+        for r in (1, 2, 3):
+            ref = _ref_dilate_cpu(mask, r)
+
+            # 1. CPU AOT C++17 parity
+            prev_aot = set_aot_enabled(True)
+            try:
+                got_aot = _dilate_mask_nd(mask, r)
+            finally:
+                set_aot_enabled(prev_aot)
+            assert got_aot.dtype == torch.bool
+            assert torch.equal(got_aot, ref), f"CPU AOT mismatch for shape={mask.shape}, r={r}"
+
+            # 2. Host-compiled CUDA C++ twin parity
+            with monkeypatch.context() as mp:
+                mp.delenv("SYNTX_DISABLE_CUSTOM_KERNELS", raising=False)
+                mp.setattr(K, "_DISABLE_CUSTOM_KERNELS", False)
+                mp.setattr(K, "_CUDA_NVRTC_FAILED", False)
+                mp.setattr(K, "_CUDA_KERNEL_CACHE", {})
+                mp.setattr(K, "has_mps_shader_backend", lambda device=None: False)
+                mp.setattr(K, "has_cuda_nvrtc_backend", lambda device=None: not K._custom_kernels_disabled())
+                mp.setattr(torch.cuda, "_compile_kernel", _make_host_cuda_compiler(), raising=False)
+
+                got_cuda = K.fused_dilate_mask_l1_3d(mask, r)
+                assert got_cuda is not None
+                assert ("dilate_mask_3d", "dilate_mask_l1_3d") in K._CUDA_KERNEL_CACHE
+                assert got_cuda.dtype == torch.bool
+                assert torch.equal(got_cuda, ref), f"CUDA twin mismatch for shape={mask.shape}, r={r}"
+
+            # 3. Live Metal MPS parity
+            if torch.backends.mps.is_available():
+                got_mps = _dilate_mask_nd(mask.to("mps"), r).cpu()
+                assert got_mps.dtype == torch.bool
+                assert torch.equal(got_mps, ref), f"MPS mismatch for shape={mask.shape}, r={r}"
+
+
+
 

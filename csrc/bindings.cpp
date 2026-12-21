@@ -393,6 +393,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("batched_mattes_mi_parzen_bwd_cpu", &syntx_aot::batched_mattes_mi_parzen_bwd_cpu);
   m.def("fixed_point_invert_loop_3d_cpu", &syntx_aot::fixed_point_invert_loop_3d_cpu);
   m.def("hybrid_lm_inverse_3d_cpu", &syntx_aot::hybrid_lm_inverse_3d_cpu);
+  m.def("anderson_invert_loop_3d_cpu", &syntx_aot::anderson_invert_loop_3d_cpu);
+  m.def("dilate_mask_l1_3d_cpu", &syntx_aot::dilate_mask_l1_3d_cpu);
 
   // 5. Resampling & 3x3 Tensor Math
   m.def("bspline_prefilter_3d_iir", &syntx_aot::bspline_prefilter_3d_iir);

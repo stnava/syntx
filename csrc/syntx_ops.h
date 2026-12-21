@@ -250,6 +250,26 @@ std::tuple<torch::Tensor, int64_t, bool> hybrid_lm_inverse_3d_cpu(
     double mean_error_threshold,
     bool stationary_boundary);
 
+std::tuple<torch::Tensor, int64_t, bool> anderson_invert_loop_3d_cpu(
+    const torch::Tensor& w_disp,
+    const c10::optional<torch::Tensor>& w_inv_init,
+    const torch::Tensor& x_base,
+    const torch::Tensor& inv_scale_vec3,
+    const c10::optional<torch::Tensor>& m_norm,
+    const c10::optional<torch::Tensor>& b_norm,
+    bool use_physical,
+    int64_t steps,
+    int64_t m,
+    double max_error_threshold,
+    double mean_error_threshold,
+    int64_t check_interval,
+    int64_t check_after,
+    bool stationary_boundary);
+
+torch::Tensor dilate_mask_l1_3d_cpu(
+    const torch::Tensor& mask,
+    int64_t radius);
+
 // ============================================================================
 // 5. Resampling (Unser IIR B-spline, Windowed-Sinc, Gaussian) & 3x3 Tensor Math
 // ============================================================================

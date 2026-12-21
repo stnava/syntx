@@ -663,6 +663,18 @@ def _dilate_mask_nd(mask: torch.Tensor, radius: int) -> torch.Tensor:
     if radius <= 0:
         return mask
     dim = mask.ndim - 1
+    if dim == 3:
+        from .kernels import fused_dilate_mask_l1_3d
+
+        fast_d = fused_dilate_mask_l1_3d(mask, int(radius))
+        if fast_d is not None:
+            return fast_d
+        if mask.device.type == "cpu":
+            from .._aot import get_aot_ext
+
+            _c = get_aot_ext()
+            if _c is not None:
+                return _c.dilate_mask_l1_3d_cpu(mask, int(radius))
     if mask.device.type != "cpu" and dim in (2, 3) and mask.numel() <= 67_108_864:
         kshape = tuple(1 if int(s) <= 1 else 3 for s in mask.shape[1:])
         key = (str(mask.device), kshape)
@@ -3404,6 +3416,50 @@ def enforce_digital_diffeomorphism_nd(
             det_f0 = _eval_det_min(W_fwd_in)
             _, _, n_fi0, n_if0 = _eval_chord_errors_vox(W_fwd_in, W_inv_in)
             det_i0 = _eval_det_min(W_inv_in)
+
+        # Fast inverse-only sparse LM repair when W_fwd is already diffeomorphic (det_f >= jac_floor)
+        # and only W_inv has an inversion defect (ICE > ice_tol or det_i < jac_floor): repairs W_inv
+        # in O(N_active) time while leaving W_fwd bitwise untouched, bypassing multi-pass shell polish.
+        if (
+            init_min_det_f >= float(jac_floor)
+            and n_full_lut > 65_536
+            and not (stationary_boundary and _has_nonzero_boundary(W_fwd_in))
+        ):
+            from .inverse import update_inverse_field_nd_hybrid_lm
+
+            lm_st: dict = {}
+            u_i_try = update_inverse_field_nd_hybrid_lm(
+                W_fwd_in,
+                W_inv_in,
+                steps=min(int(steps), 20),
+                max_error_threshold=float(ice_tol),
+                mean_error_threshold=min(float(ice_tol) * 0.5, 0.02),
+                spacing=spacing if use_physical else None,
+                origin=origin if use_physical else None,
+                direction=direction if use_physical else None,
+                X_phys=X_base if use_physical else None,
+                stationary_boundary=stationary_boundary,
+                stats=lm_st,
+            )
+            det_i_try = _eval_det_min(u_i_try)
+            _, _, n_fi_try, n_if_try = _eval_chord_errors_vox(W_fwd_in, u_i_try)
+            min_di_try, max_if_try = [
+                float(v) for v in torch.stack([det_i_try.amin(), n_if_try.amax()]).tolist()
+            ]
+            if min_di_try >= float(jac_floor) and max_if_try <= float(ice_tol):
+                if stats is not None:
+                    stats["steps"] = max(int(lm_st.get("steps", 1)), 1)
+                    stats["active_voxels"] = int(((u_i_try - W_inv_in).abs().amax(dim=-1) > 0.0).sum().item())
+                    stats["initial_min_det_fwd"] = init_min_det_f
+                    stats["final_min_det_fwd"] = init_min_det_f
+                    stats["initial_min_det_inv"] = init_min_det_i
+                    stats["final_min_det_inv"] = min_di_try
+                    stats["initial_max_ice_vox"] = init_max_if
+                    stats["final_max_ice_vox"] = max_if_try
+                if channels_first:
+                    return W_fwd, torch.movedim(u_i_try, -1, 1)
+                return W_fwd, u_i_try
+            del u_i_try, det_i_try, n_fi_try, n_if_try
 
         u_f = W_fwd_in.clone()
         u_i = W_inv_in.clone()

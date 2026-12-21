@@ -1093,3 +1093,59 @@ def test_standalone_integrate_momentum_pytorch_and_jax_digital_diffeomorphism():
     assert len(traj_jax) == 3
 
 
+def test_inverse_only_sparse_lm_fastpath_leaves_fwd_bitwise_untouched():
+    """When W_fwd is already diffeomorphic (det >= jac_floor) on a 3-D volume (>65k voxels)
+    and only W_inv has an ICE/fold inversion error, enforce_digital_diffeomorphism_nd repairs
+    W_inv via sparse hybrid_lm while leaving W_fwd 100% bitwise untouched."""
+    spatial = (44, 44, 44)  # 85,184 voxels (> 65,536 threshold)
+    spacing = (1.0, 1.0, 1.0)
+    origin = (-22.0, -22.0, -22.0)
+    direction = np.diag([-1.0, -1.0, 1.0])
+    dtype = torch.float32
+
+    bmask = get_boundary_mask(spatial, torch.device("cpu"), dtype)
+    zz, yy, xx = torch.meshgrid(
+        torch.linspace(-1.0, 1.0, spatial[0], dtype=dtype),
+        torch.linspace(-1.0, 1.0, spatial[1], dtype=dtype),
+        torch.linspace(-1.0, 1.0, spatial[2], dtype=dtype),
+        indexing="ij",
+    )
+    env = ((1.0 - xx * xx) * (1.0 - yy * yy) * (1.0 - zz * zz)).clamp(min=0.0).pow(1.5)
+    w_fwd = torch.stack(
+        [
+            env * 2.2 * torch.sin(np.pi * xx) * torch.cos(0.5 * np.pi * yy),
+            env * 2.0 * torch.sin(np.pi * yy) * torch.cos(0.5 * np.pi * zz),
+            env * 1.8 * torch.sin(np.pi * zz) * torch.cos(0.5 * np.pi * xx),
+        ],
+        dim=-1,
+    ).unsqueeze(0) * bmask
+
+    w_inv_exact = update_inverse_field_nd_hybrid_lm(
+        w_fwd, None, steps=20, max_error_threshold=1e-4, mean_error_threshold=1e-5,
+        spacing=spacing, origin=origin, direction=direction, stationary_boundary=True,
+    )
+    # Inject a localized inversion error strictly into W_inv (W_fwd stays cleanly diffeomorphic)
+    r2 = (xx - 0.1) ** 2 + (yy + 0.1) ** 2 + zz**2
+    defect = (1.1 * torch.exp(-r2 / (2.0 * 0.10**2))).unsqueeze(0).unsqueeze(-1)
+    w_inv_bad = (w_inv_exact + defect * torch.tensor([0.8, -0.5, 0.4], dtype=dtype)) * bmask
+
+    st: dict = {}
+    f_out, i_out = enforce_digital_diffeomorphism_nd(
+        w_fwd,
+        w_inv_bad,
+        spacing=spacing,
+        origin=origin,
+        direction=direction,
+        ice_tol=0.30,
+        jac_floor=0.05,
+        steps=25,
+        stats=st,
+    )
+    assert st["initial_max_ice_vox"] > 0.5
+    assert st["final_min_det_fwd"] >= 0.05
+    assert st["final_min_det_inv"] >= 0.05
+    assert st["final_max_ice_vox"] <= 0.30
+    assert torch.equal(f_out, w_fwd)
+
+
+

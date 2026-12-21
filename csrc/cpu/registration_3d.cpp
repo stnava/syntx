@@ -2023,4 +2023,655 @@ std::tuple<torch::Tensor, int64_t, bool> hybrid_lm_inverse_3d_cpu(
   return std::make_tuple(v_out, max_steps_used, all_converged);
 }
 
+std::tuple<torch::Tensor, int64_t, bool> anderson_invert_loop_3d_cpu(
+    const torch::Tensor& w_disp,
+    const c10::optional<torch::Tensor>& w_inv_init,
+    const torch::Tensor& x_base,
+    const torch::Tensor& inv_scale_vec3,
+    const c10::optional<torch::Tensor>& m_norm,
+    const c10::optional<torch::Tensor>& b_norm,
+    bool use_physical,
+    int64_t steps,
+    int64_t m,
+    double max_error_threshold,
+    double mean_error_threshold,
+    int64_t check_interval,
+    int64_t check_after,
+    bool stationary_boundary) {
+  TORCH_CHECK(w_disp.dim() == 5 && w_disp.size(4) == 3, "anderson_invert_loop_3d_cpu expects (B, Z, Y, X, 3)");
+  TORCH_CHECK(m >= 1 && m <= 5, "anderson_invert_loop_3d_cpu expects 1 <= m <= 5");
+  auto u_c = w_disp.contiguous();
+  auto v_out = (w_inv_init.has_value() && w_inv_init->defined())
+                   ? w_inv_init->to(u_c.scalar_type()).contiguous().clone()
+                   : (-u_c);
+  if (steps <= 0 || u_c.numel() == 0) {
+    return std::make_tuple(v_out, static_cast<int64_t>(0), false);
+  }
+
+  const int64_t B = u_c.size(0);
+  const int64_t Z = u_c.size(1);
+  const int64_t Y = u_c.size(2);
+  const int64_t X = u_c.size(3);
+  const int64_t n_vox = Z * Y * X;
+  const int64_t n_elem = n_vox * 3;
+  const int64_t YX = Y * X;
+  const int64_t xb_batch = x_base.size(0);
+
+  auto xb_c = x_base.to(u_c.scalar_type()).contiguous();
+  auto sc_c = inv_scale_vec3.to(torch::kFloat64).cpu().contiguous();
+  const double sc0 = sc_c.data_ptr<double>()[0];
+  const double sc1 = sc_c.data_ptr<double>()[1];
+  const double sc2 = sc_c.data_ptr<double>()[2];
+
+  double Mn[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  double bn[3] = {0, 0, 0};
+  if (use_physical) {
+    TORCH_CHECK(m_norm.has_value() && b_norm.has_value(), "use_physical requires m_norm and b_norm");
+    auto mc = m_norm->to(torch::kFloat64).cpu().contiguous();
+    auto bc = b_norm->to(torch::kFloat64).cpu().contiguous();
+    std::copy(mc.data_ptr<double>(), mc.data_ptr<double>() + 9, Mn);
+    std::copy(bc.data_ptr<double>(), bc.data_ptr<double>() + 3, bn);
+  }
+
+  const bool can_converge = (max_error_threshold >= 0.0 && mean_error_threshold >= 0.0);
+  const bool need_mean = can_converge && std::isfinite(mean_error_threshold);
+  const int64_t first_check =
+      (check_after > 0) ? std::min<int64_t>(std::max<int64_t>(check_after, 1), steps) : -1;
+
+  auto should_check_at = [&](int64_t iter) -> bool {
+    if (!can_converge) return false;
+    const bool checks_on = (check_interval > 0);
+    if (first_check < 0) {
+      return checks_on && (((iter + 1) % check_interval == 0) || (iter == steps - 1));
+    }
+    return (iter + 1 == first_check) ||
+           (checks_on && iter + 1 > first_check && ((iter + 1 - first_check) % check_interval == 0)) ||
+           (iter == steps - 1);
+  };
+
+  std::vector<uint8_t> done_b(static_cast<size_t>(B), 0);
+  std::vector<int64_t> conv_step_b(static_cast<size_t>(B), steps);
+
+  AT_DISPATCH_FLOATING_TYPES(u_c.scalar_type(), "anderson_invert_loop_3d_cpu", [&]() {
+    const scalar_t* __restrict__ u_all = u_c.data_ptr<scalar_t>();
+    scalar_t* __restrict__ v_all = v_out.data_ptr<scalar_t>();
+    const scalar_t* __restrict__ xb_all = xb_c.data_ptr<scalar_t>();
+
+    constexpr int64_t kChunk = 8192;
+    const int64_t n_ch = (n_vox + kChunk - 1) / kChunk;
+    const int64_t kElemChunk = 16384;
+    const int64_t n_ech = (n_elem + kElemChunk - 1) / kElemChunk;
+    const int64_t max_hist = m + 1;
+
+    // Uninitialized raw buffers avoid ~1.5-2 GB of redundant zero-fill page faults per call.
+    auto alloc_raw = [](int64_t count) {
+      return std::unique_ptr<scalar_t[]>(new scalar_t[static_cast<size_t>(count)]);
+    };
+    auto err_cur = alloc_raw(n_elem);
+    auto sn_cur = alloc_raw(n_vox);
+    auto err_cand = alloc_raw(n_elem);
+    auto sn_cand = alloc_raw(n_vox);
+    auto v_buf_a = alloc_raw(n_elem);
+    auto v_buf_b = alloc_raw(n_elem);
+
+    std::vector<std::unique_ptr<scalar_t[]>> R_ring(static_cast<size_t>(max_hist));
+    std::vector<std::unique_ptr<scalar_t[]>> G_ring(static_cast<size_t>(max_hist));
+    std::vector<double> ch_max(static_cast<size_t>(n_ch), 0.0);
+    std::vector<double> ch_sum(static_cast<size_t>(n_ch), 0.0);
+    std::vector<double> ch_rsq(static_cast<size_t>(n_ch), 0.0);
+    std::vector<double> ch_gram(static_cast<size_t>(n_ech * 20), 0.0);
+
+    const scalar_t s_sc0 = static_cast<scalar_t>(sc0);
+    const scalar_t s_sc1 = static_cast<scalar_t>(sc1);
+    const scalar_t s_sc2 = static_cast<scalar_t>(sc2);
+    const scalar_t s_Mn0 = static_cast<scalar_t>(Mn[0]), s_Mn1 = static_cast<scalar_t>(Mn[1]), s_Mn2 = static_cast<scalar_t>(Mn[2]);
+    const scalar_t s_Mn3 = static_cast<scalar_t>(Mn[3]), s_Mn4 = static_cast<scalar_t>(Mn[4]), s_Mn5 = static_cast<scalar_t>(Mn[5]);
+    const scalar_t s_Mn6 = static_cast<scalar_t>(Mn[6]), s_Mn7 = static_cast<scalar_t>(Mn[7]), s_Mn8 = static_cast<scalar_t>(Mn[8]);
+    const scalar_t s_bn0 = static_cast<scalar_t>(bn[0]), s_bn1 = static_cast<scalar_t>(bn[1]), s_bn2 = static_cast<scalar_t>(bn[2]);
+
+    auto zero_faces_vec3 = [&](scalar_t* __restrict__ ptr, const scalar_t* __restrict__ v_for_r, scalar_t* __restrict__ r_out) {
+      if (!stationary_boundary) return;
+      auto z_voxel = [&](int64_t i) {
+        ptr[i * 3 + 0] = static_cast<scalar_t>(0);
+        ptr[i * 3 + 1] = static_cast<scalar_t>(0);
+        ptr[i * 3 + 2] = static_cast<scalar_t>(0);
+        if (r_out != nullptr) {
+          r_out[i * 3 + 0] = -v_for_r[i * 3 + 0];
+          r_out[i * 3 + 1] = -v_for_r[i * 3 + 1];
+          r_out[i * 3 + 2] = -v_for_r[i * 3 + 2];
+        }
+      };
+      // z = 0 and z = Z - 1
+      for (int64_t i = 0; i < YX; ++i) z_voxel(i);
+      if (Z > 1) {
+        const int64_t base = (Z - 1) * YX;
+        for (int64_t i = 0; i < YX; ++i) z_voxel(base + i);
+      }
+      // y = 0, Y - 1 and x = 0, X - 1 for interior z
+      if (Z > 2) {
+        at::parallel_for(1, Z - 1, 4, [&](int64_t zb, int64_t ze) {
+          for (int64_t iz = zb; iz < ze; ++iz) {
+            const int64_t zoff = iz * YX;
+            for (int64_t ix = 0; ix < X; ++ix) z_voxel(zoff + ix);
+            if (Y > 1) {
+              const int64_t yhi = zoff + (Y - 1) * X;
+              for (int64_t ix = 0; ix < X; ++ix) z_voxel(yhi + ix);
+            }
+            for (int64_t iy = 1; iy < Y - 1; ++iy) {
+              const int64_t row = zoff + iy * X;
+              z_voxel(row);
+              if (X > 1) z_voxel(row + X - 1);
+            }
+          }
+        });
+      }
+    };
+
+    auto eval_residual = [&](const scalar_t* __restrict__ ub,
+                             const scalar_t* __restrict__ vb,
+                             const scalar_t* __restrict__ xbb,
+                             scalar_t* __restrict__ eb,
+                             scalar_t* __restrict__ snb,
+                             double& out_max,
+                             double& out_mean,
+                             double& out_rsq) {
+      at::parallel_for(0, n_ch, 1, [&](int64_t cb, int64_t ce) {
+        for (int64_t c = cb; c < ce; ++c) {
+          const int64_t i0 = c * kChunk;
+          const int64_t i1 = std::min<int64_t>(n_vox, i0 + kChunk);
+          double loc_max = 0.0;
+          double loc_sum = 0.0;
+          double loc_rsq = 0.0;
+          for (int64_t i = i0; i < i1; ++i) {
+            const scalar_t vx = vb[i * 3 + 0];
+            const scalar_t vy = vb[i * 3 + 1];
+            const scalar_t vz = vb[i * 3 + 2];
+            const scalar_t px = xbb[i * 3 + 0] + vx;
+            const scalar_t py = xbb[i * 3 + 1] + vy;
+            const scalar_t pz = xbb[i * 3 + 2] + vz;
+
+            scalar_t nx, ny, nz;
+            if (use_physical) {
+              nx = px * s_Mn0 + py * s_Mn3 + pz * s_Mn6 + s_bn0;
+              ny = px * s_Mn1 + py * s_Mn4 + pz * s_Mn7 + s_bn1;
+              nz = px * s_Mn2 + py * s_Mn5 + pz * s_Mn8 + s_bn2;
+            } else {
+              nx = px;
+              ny = py;
+              nz = pz;
+            }
+
+            scalar_t u_s[3];
+            sample_trilinear_border_3d<scalar_t>(ub, Z, Y, X, nx, ny, nz, u_s);
+            const scalar_t ex = u_s[0] + vx;
+            const scalar_t ey = u_s[1] + vy;
+            const scalar_t ez = u_s[2] + vz;
+            eb[i * 3 + 0] = ex;
+            eb[i * 3 + 1] = ey;
+            eb[i * 3 + 2] = ez;
+
+            const scalar_t d0 = ex * s_sc0;
+            const scalar_t d1 = ey * s_sc1;
+            const scalar_t d2 = ez * s_sc2;
+            const scalar_t sq = d0 * d0 + d1 * d1 + d2 * d2;
+            const scalar_t sn = std::sqrt(sq);
+            snb[i] = sn;
+            const double snd = static_cast<double>(sn);
+            if (snd > loc_max) loc_max = snd;
+            loc_sum += snd;
+            loc_rsq += static_cast<double>(sq);
+          }
+          ch_max[c] = loc_max;
+          ch_sum[c] = loc_sum;
+          ch_rsq[c] = loc_rsq;
+        }
+      });
+
+      double b_max = 0.0, b_sum = 0.0, b_rsq = 0.0;
+      for (int64_t c = 0; c < n_ch; ++c) {
+        if (ch_max[c] > b_max) b_max = ch_max[c];
+        b_sum += ch_sum[c];
+        b_rsq += ch_rsq[c];
+      }
+      out_max = b_max;
+      out_mean = b_sum / static_cast<double>(n_vox);
+      out_rsq = b_rsq;
+    };
+
+    for (int64_t b = 0; b < B; ++b) {
+      const scalar_t* __restrict__ ub = u_all + b * n_elem;
+      scalar_t* __restrict__ vb_out = v_all + b * n_elem;
+      const scalar_t* __restrict__ xbb = xb_all + ((xb_batch == 1) ? 0 : (b * n_elem));
+
+      // Work in ping-pong buffers (v_cur, v_nxt) to eliminate full-volume memcpy on accepted steps.
+      scalar_t* v_cur = v_buf_a.get();
+      scalar_t* v_nxt = v_buf_b.get();
+      std::memcpy(v_cur, vb_out, static_cast<size_t>(n_elem) * sizeof(scalar_t));
+
+      std::vector<int64_t> hist_order;
+      hist_order.reserve(static_cast<size_t>(max_hist));
+
+      bool cached_valid = false;
+      double cur_max = 0.0, cur_mean = 0.0, cur_rsq = 0.0;
+
+      for (int64_t iter = 0; iter < steps; ++iter) {
+        if (!cached_valid) {
+          eval_residual(ub, v_cur, xbb, err_cur.get(), sn_cur.get(), cur_max, cur_mean, cur_rsq);
+        }
+        cached_valid = false;
+
+        if (can_converge) {
+          const bool conv_now =
+              (cur_max <= max_error_threshold) && (!need_mean || (cur_mean <= mean_error_threshold));
+          if (conv_now) {
+            done_b[b] = 1;
+            conv_step_b[b] = iter;
+            break;
+          }
+        }
+
+        // Select ring buffer slot for (r_k, g_k)
+        int64_t slot = 0;
+        if (static_cast<int64_t>(hist_order.size()) == max_hist) {
+          slot = hist_order.front();
+          hist_order.erase(hist_order.begin());
+        } else {
+          slot = static_cast<int64_t>(hist_order.size());
+          if (!R_ring[slot]) {
+            R_ring[slot] = alloc_raw(n_elem);
+            G_ring[slot] = alloc_raw(n_elem);
+          }
+        }
+        hist_order.push_back(slot);
+
+        scalar_t* __restrict__ rk_ptr = R_ring[slot].get();
+        scalar_t* __restrict__ gk_ptr = G_ring[slot].get();
+        const scalar_t* __restrict__ eb = err_cur.get();
+        const scalar_t* __restrict__ snb = sn_cur.get();
+        const scalar_t eps = static_cast<scalar_t>((iter == 0) ? 0.75 : 0.5);
+        const scalar_t clip_thr = eps * static_cast<scalar_t>(cur_max);
+        const scalar_t min_sn = static_cast<scalar_t>(1e-10);
+
+        // Flat branch-free clipped FP step + r_k = g_k - v_k (SIMD friendly), then face-only zeroing
+        at::parallel_for(0, n_vox, 8192, [&](int64_t i0, int64_t i1) {
+          for (int64_t i = i0; i < i1; ++i) {
+            const scalar_t sn = snb[i];
+            const scalar_t cs = (sn > clip_thr) ? (clip_thr / (sn > min_sn ? sn : min_sn)) : static_cast<scalar_t>(1);
+            const scalar_t fac = eps * cs;
+            const int64_t j = i * 3;
+            const scalar_t d0 = -fac * eb[j + 0];
+            const scalar_t d1 = -fac * eb[j + 1];
+            const scalar_t d2 = -fac * eb[j + 2];
+            gk_ptr[j + 0] = v_cur[j + 0] + d0;
+            gk_ptr[j + 1] = v_cur[j + 1] + d1;
+            gk_ptr[j + 2] = v_cur[j + 2] + d2;
+            rk_ptr[j + 0] = d0;
+            rk_ptr[j + 1] = d1;
+            rk_ptr[j + 2] = d2;
+          }
+        });
+        zero_faces_vec3(gk_ptr, v_cur, rk_ptr);
+
+        const int64_t m_k = static_cast<int64_t>(hist_order.size());
+        if (m_k < 2) {
+          std::memcpy(v_cur, gk_ptr, static_cast<size_t>(n_elem) * sizeof(scalar_t));
+          continue;
+        }
+
+        const int n_cols = static_cast<int>(m_k - 1);
+        const scalar_t* __restrict__ r0 = R_ring[hist_order[0]].get();
+        const scalar_t* __restrict__ r1 = (n_cols > 1) ? R_ring[hist_order[1]].get() : r0;
+        const scalar_t* __restrict__ r2 = (n_cols > 2) ? R_ring[hist_order[2]].get() : r0;
+        const scalar_t* __restrict__ r3 = (n_cols > 3) ? R_ring[hist_order[3]].get() : r0;
+        const scalar_t* __restrict__ r4 = (n_cols > 4) ? R_ring[hist_order[4]].get() : r0;
+        const scalar_t* __restrict__ g0 = G_ring[hist_order[0]].get();
+        const scalar_t* __restrict__ g1 = (n_cols > 1) ? G_ring[hist_order[1]].get() : g0;
+        const scalar_t* __restrict__ g2 = (n_cols > 2) ? G_ring[hist_order[2]].get() : g0;
+        const scalar_t* __restrict__ g3 = (n_cols > 3) ? G_ring[hist_order[3]].get() : g0;
+        const scalar_t* __restrict__ g4 = (n_cols > 4) ? G_ring[hist_order[4]].get() : g0;
+        const scalar_t* __restrict__ rn = rk_ptr;
+        const scalar_t* __restrict__ gn = gk_ptr;
+
+        // Specialized unrolled SIMD-vectorizable blocked Gram + RHS accumulation
+        at::parallel_for(0, n_ech, 1, [&](int64_t cb, int64_t ce) {
+          for (int64_t c = cb; c < ce; ++c) {
+            const int64_t i0 = c * kElemChunk;
+            const int64_t i1 = std::min<int64_t>(n_elem, i0 + kElemChunk);
+            double* dst = ch_gram.data() + c * 20;
+            if (n_cols == 1) {
+              double s_rhs0 = 0.0, s_g00 = 0.0;
+              for (int64_t idx = i0; idx < i1; ++idx) {
+                const scalar_t rv = rn[idx];
+                const scalar_t d0 = rv - r0[idx];
+                s_rhs0 += static_cast<double>(d0 * rv);
+                s_g00 += static_cast<double>(d0 * d0);
+              }
+              dst[0] = s_rhs0;
+              dst[5] = s_g00;
+            } else if (n_cols == 2) {
+              double s_r0 = 0.0, s_r1 = 0.0, g00 = 0.0, g01 = 0.0, g11 = 0.0;
+              for (int64_t idx = i0; idx < i1; ++idx) {
+                const scalar_t rv = rn[idx];
+                const scalar_t d0 = rv - r0[idx], d1 = rv - r1[idx];
+                s_r0 += static_cast<double>(d0 * rv);
+                s_r1 += static_cast<double>(d1 * rv);
+                g00 += static_cast<double>(d0 * d0);
+                g01 += static_cast<double>(d0 * d1);
+                g11 += static_cast<double>(d1 * d1);
+              }
+              dst[0] = s_r0; dst[1] = s_r1;
+              dst[5] = g00; dst[6] = g01; dst[7] = g11;
+            } else if (n_cols == 3) {
+              double s_r0 = 0.0, s_r1 = 0.0, s_r2 = 0.0;
+              double g00 = 0.0, g01 = 0.0, g02 = 0.0, g11 = 0.0, g12 = 0.0, g22 = 0.0;
+              for (int64_t idx = i0; idx < i1; ++idx) {
+                const scalar_t rv = rn[idx];
+                const scalar_t d0 = rv - r0[idx], d1 = rv - r1[idx], d2 = rv - r2[idx];
+                s_r0 += static_cast<double>(d0 * rv);
+                s_r1 += static_cast<double>(d1 * rv);
+                s_r2 += static_cast<double>(d2 * rv);
+                g00 += static_cast<double>(d0 * d0); g01 += static_cast<double>(d0 * d1); g02 += static_cast<double>(d0 * d2);
+                g11 += static_cast<double>(d1 * d1); g12 += static_cast<double>(d1 * d2); g22 += static_cast<double>(d2 * d2);
+              }
+              dst[0] = s_r0; dst[1] = s_r1; dst[2] = s_r2;
+              dst[5] = g00; dst[6] = g01; dst[7] = g02; dst[8] = g11; dst[9] = g12; dst[10] = g22;
+            } else if (n_cols == 4) {
+              double s_r0 = 0.0, s_r1 = 0.0, s_r2 = 0.0, s_r3 = 0.0;
+              double g00 = 0.0, g01 = 0.0, g02 = 0.0, g03 = 0.0;
+              double g11 = 0.0, g12 = 0.0, g13 = 0.0, g22 = 0.0, g23 = 0.0, g33 = 0.0;
+              for (int64_t idx = i0; idx < i1; ++idx) {
+                const scalar_t rv = rn[idx];
+                const scalar_t d0 = rv - r0[idx], d1 = rv - r1[idx], d2 = rv - r2[idx], d3 = rv - r3[idx];
+                s_r0 += static_cast<double>(d0 * rv); s_r1 += static_cast<double>(d1 * rv);
+                s_r2 += static_cast<double>(d2 * rv); s_r3 += static_cast<double>(d3 * rv);
+                g00 += static_cast<double>(d0 * d0); g01 += static_cast<double>(d0 * d1); g02 += static_cast<double>(d0 * d2); g03 += static_cast<double>(d0 * d3);
+                g11 += static_cast<double>(d1 * d1); g12 += static_cast<double>(d1 * d2); g13 += static_cast<double>(d1 * d3);
+                g22 += static_cast<double>(d2 * d2); g23 += static_cast<double>(d2 * d3); g33 += static_cast<double>(d3 * d3);
+              }
+              dst[0] = s_r0; dst[1] = s_r1; dst[2] = s_r2; dst[3] = s_r3;
+              dst[5] = g00; dst[6] = g01; dst[7] = g02; dst[8] = g03;
+              dst[9] = g11; dst[10] = g12; dst[11] = g13; dst[12] = g22; dst[13] = g23; dst[14] = g33;
+            } else {
+              double s_r0 = 0.0, s_r1 = 0.0, s_r2 = 0.0, s_r3 = 0.0, s_r4 = 0.0;
+              double g00 = 0.0, g01 = 0.0, g02 = 0.0, g03 = 0.0, g04 = 0.0;
+              double g11 = 0.0, g12 = 0.0, g13 = 0.0, g14 = 0.0;
+              double g22 = 0.0, g23 = 0.0, g24 = 0.0, g33 = 0.0, g34 = 0.0, g44 = 0.0;
+              for (int64_t idx = i0; idx < i1; ++idx) {
+                const scalar_t rv = rn[idx];
+                const scalar_t d0 = rv - r0[idx], d1 = rv - r1[idx], d2 = rv - r2[idx], d3 = rv - r3[idx], d4 = rv - r4[idx];
+                s_r0 += static_cast<double>(d0 * rv); s_r1 += static_cast<double>(d1 * rv);
+                s_r2 += static_cast<double>(d2 * rv); s_r3 += static_cast<double>(d3 * rv); s_r4 += static_cast<double>(d4 * rv);
+                g00 += static_cast<double>(d0 * d0); g01 += static_cast<double>(d0 * d1); g02 += static_cast<double>(d0 * d2); g03 += static_cast<double>(d0 * d3); g04 += static_cast<double>(d0 * d4);
+                g11 += static_cast<double>(d1 * d1); g12 += static_cast<double>(d1 * d2); g13 += static_cast<double>(d1 * d3); g14 += static_cast<double>(d1 * d4);
+                g22 += static_cast<double>(d2 * d2); g23 += static_cast<double>(d2 * d3); g24 += static_cast<double>(d2 * d4);
+                g33 += static_cast<double>(d3 * d3); g34 += static_cast<double>(d3 * d4); g44 += static_cast<double>(d4 * d4);
+              }
+              dst[0] = s_r0; dst[1] = s_r1; dst[2] = s_r2; dst[3] = s_r3; dst[4] = s_r4;
+              dst[5] = g00; dst[6] = g01; dst[7] = g02; dst[8] = g03; dst[9] = g04;
+              dst[10] = g11; dst[11] = g12; dst[12] = g13; dst[13] = g14;
+              dst[14] = g22; dst[15] = g23; dst[16] = g24; dst[17] = g33; dst[18] = g34; dst[19] = g44;
+            }
+          }
+        });
+
+        double rhs_v[5] = {0, 0, 0, 0, 0};
+        double gram[5][5] = {{0}};
+        const int n_tri = (n_cols * (n_cols + 1)) / 2;
+        double tri_sum[15] = {0};
+        for (int64_t c = 0; c < n_ech; ++c) {
+          const double* src = ch_gram.data() + c * 20;
+          for (int col = 0; col < n_cols; ++col) rhs_v[col] += src[col];
+          for (int t = 0; t < n_tri; ++t) tri_sum[t] += src[5 + t];
+        }
+        {
+          int tri = 0;
+          for (int ic = 0; ic < n_cols; ++ic) {
+            for (int jc = ic; jc < n_cols; ++jc) {
+              const double v = tri_sum[tri++];
+              gram[ic][jc] = v;
+              gram[jc][ic] = v;
+            }
+            gram[ic][ic] += 1e-10;
+          }
+        }
+
+        // Jacobi-equilibrated Gauss-Jordan solve for <= 5x5 SPD system
+        double d_inv[5];
+        double M_aug[5][6];
+        for (int ic = 0; ic < n_cols; ++ic) {
+          d_inv[ic] = 1.0 / std::sqrt(std::max(gram[ic][ic], 1e-30));
+        }
+        for (int ic = 0; ic < n_cols; ++ic) {
+          for (int jc = 0; jc < n_cols; ++jc) {
+            M_aug[ic][jc] = gram[ic][jc] * d_inv[ic] * d_inv[jc];
+          }
+          M_aug[ic][n_cols] = rhs_v[ic] * d_inv[ic];
+        }
+        for (int piv = 0; piv < n_cols; ++piv) {
+          const double diag = M_aug[piv][piv];
+          const double inv_diag = (std::abs(diag) > 1e-30) ? (1.0 / diag) : 0.0;
+          for (int jc = 0; jc <= n_cols; ++jc) M_aug[piv][jc] *= inv_diag;
+          for (int ic = 0; ic < n_cols; ++ic) {
+            if (ic == piv) continue;
+            const double fac = M_aug[ic][piv];
+            for (int jc = 0; jc <= n_cols; ++jc) {
+              M_aug[ic][jc] -= fac * M_aug[piv][jc];
+            }
+          }
+        }
+        scalar_t gam[5] = {0, 0, 0, 0, 0};
+        for (int ic = 0; ic < n_cols; ++ic) {
+          gam[ic] = static_cast<scalar_t>(M_aug[ic][n_cols] * d_inv[ic]);
+        }
+
+        // Flat SIMD-vectorizable linear combination -> v_nxt, then face-only zeroing
+        const scalar_t g_sum = gam[0] + (n_cols > 1 ? gam[1] : static_cast<scalar_t>(0))
+                             + (n_cols > 2 ? gam[2] : static_cast<scalar_t>(0))
+                             + (n_cols > 3 ? gam[3] : static_cast<scalar_t>(0))
+                             + (n_cols > 4 ? gam[4] : static_cast<scalar_t>(0));
+        const scalar_t w_gn = static_cast<scalar_t>(1) - g_sum;
+        const scalar_t w_rn = -g_sum;
+        at::parallel_for(0, n_elem, 16384, [&](int64_t i0, int64_t i1) {
+          if (n_cols == 1) {
+            const scalar_t c0 = gam[0];
+            for (int64_t idx = i0; idx < i1; ++idx) {
+              v_nxt[idx] = w_gn * gn[idx] + w_rn * rn[idx] + c0 * (g0[idx] + r0[idx]);
+            }
+          } else if (n_cols == 2) {
+            const scalar_t c0 = gam[0], c1 = gam[1];
+            for (int64_t idx = i0; idx < i1; ++idx) {
+              v_nxt[idx] = w_gn * gn[idx] + w_rn * rn[idx]
+                         + c0 * (g0[idx] + r0[idx]) + c1 * (g1[idx] + r1[idx]);
+            }
+          } else if (n_cols == 3) {
+            const scalar_t c0 = gam[0], c1 = gam[1], c2 = gam[2];
+            for (int64_t idx = i0; idx < i1; ++idx) {
+              v_nxt[idx] = w_gn * gn[idx] + w_rn * rn[idx]
+                         + c0 * (g0[idx] + r0[idx]) + c1 * (g1[idx] + r1[idx]) + c2 * (g2[idx] + r2[idx]);
+            }
+          } else if (n_cols == 4) {
+            const scalar_t c0 = gam[0], c1 = gam[1], c2 = gam[2], c3 = gam[3];
+            for (int64_t idx = i0; idx < i1; ++idx) {
+              v_nxt[idx] = w_gn * gn[idx] + w_rn * rn[idx]
+                         + c0 * (g0[idx] + r0[idx]) + c1 * (g1[idx] + r1[idx])
+                         + c2 * (g2[idx] + r2[idx]) + c3 * (g3[idx] + r3[idx]);
+            }
+          } else {
+            const scalar_t c0 = gam[0], c1 = gam[1], c2 = gam[2], c3 = gam[3], c4 = gam[4];
+            for (int64_t idx = i0; idx < i1; ++idx) {
+              v_nxt[idx] = w_gn * gn[idx] + w_rn * rn[idx]
+                         + c0 * (g0[idx] + r0[idx]) + c1 * (g1[idx] + r1[idx])
+                         + c2 * (g2[idx] + r2[idx]) + c3 * (g3[idx] + r3[idx]) + c4 * (g4[idx] + r4[idx]);
+            }
+          }
+        });
+        zero_faces_vec3(v_nxt, nullptr, nullptr);
+
+        // Evaluate candidate residual (and reuse directly on next iteration if accepted!)
+        double cand_max = 0.0, cand_mean = 0.0, cand_rsq = 0.0;
+        eval_residual(ub, v_nxt, xbb, err_cand.get(), sn_cand.get(), cand_max, cand_mean, cand_rsq);
+
+        if (cand_rsq <= cur_rsq * 1.21) {
+          std::swap(v_cur, v_nxt);
+          err_cur.swap(err_cand);
+          sn_cur.swap(sn_cand);
+          cur_max = cand_max;
+          cur_mean = cand_mean;
+          cur_rsq = cand_rsq;
+          cached_valid = true;
+        } else {
+          std::memcpy(v_cur, gk_ptr, static_cast<size_t>(n_elem) * sizeof(scalar_t));
+          cached_valid = false;
+        }
+      }
+
+      std::memcpy(vb_out, v_cur, static_cast<size_t>(n_elem) * sizeof(scalar_t));
+    }
+  });
+
+  // Reconstruct exact batched convergence metadata matching update_inverse_field_nd_anderson
+  bool all_done = true;
+  int64_t max_cs = 0;
+  for (int64_t b = 0; b < B; ++b) {
+    if (!done_b[b]) all_done = false;
+    if (conv_step_b[b] > max_cs) max_cs = conv_step_b[b];
+  }
+  bool converged = false;
+  int64_t steps_taken = steps;
+  if (all_done && can_converge) {
+    for (int64_t it = max_cs; it < steps; ++it) {
+      if (should_check_at(it)) {
+        converged = true;
+        steps_taken = max_cs;
+        break;
+      }
+    }
+  }
+
+  return std::make_tuple(v_out, steps_taken, converged);
+}
+
+torch::Tensor dilate_mask_l1_3d_cpu(const torch::Tensor& mask, int64_t radius) {
+  TORCH_CHECK(mask.dim() == 4, "dilate_mask_l1_3d_cpu expects (B, Z, Y, X) tensor");
+  if (radius <= 0 || mask.numel() == 0) {
+    return mask.to(torch::kBool).clone();
+  }
+  auto cur = mask.to(torch::kUInt8).contiguous();
+  const int64_t B = cur.size(0);
+  const int64_t Z = cur.size(1);
+  const int64_t Y = cur.size(2);
+  const int64_t X = cur.size(3);
+  const int64_t YX = Y * X;
+  const int64_t ZYX = Z * YX;
+
+  auto nxt = torch::empty_like(cur);
+
+  // Single-pass Manhattan |dz|+|dy|+|dx| <= r for r <= 2; iterate r=2/1 passes for larger r.
+  int64_t rem = radius;
+  while (rem > 0) {
+    const int r_step = (rem >= 2) ? 2 : 1;
+    const uint8_t* __restrict__ src_all = cur.data_ptr<uint8_t>();
+    uint8_t* __restrict__ dst_all = nxt.data_ptr<uint8_t>();
+
+    for (int64_t b = 0; b < B; ++b) {
+      const uint8_t* __restrict__ src = src_all + b * ZYX;
+      uint8_t* __restrict__ dst = dst_all + b * ZYX;
+
+      // Track non-empty z-slices to skip all-zero slabs in O(1)
+      std::vector<uint8_t> z_has(static_cast<size_t>(Z), 0);
+      at::parallel_for(0, Z, 1, [&](int64_t zb, int64_t ze) {
+        for (int64_t iz = zb; iz < ze; ++iz) {
+          const uint8_t* p = src + iz * YX;
+          uint8_t any_nz = 0;
+          for (int64_t k = 0; k < YX; ++k) {
+            if (p[k]) {
+              any_nz = 1;
+              break;
+            }
+          }
+          z_has[static_cast<size_t>(iz)] = any_nz;
+        }
+      });
+
+      at::parallel_for(0, Z, 2, [&](int64_t zb, int64_t ze) {
+        for (int64_t iz = zb; iz < ze; ++iz) {
+          uint8_t* __restrict__ d_slice = dst + iz * YX;
+          bool near_active = false;
+          const int64_t z_lo = std::max<int64_t>(0, iz - r_step);
+          const int64_t z_hi = std::min<int64_t>(Z - 1, iz + r_step);
+          for (int64_t zz = z_lo; zz <= z_hi; ++zz) {
+            if (z_has[static_cast<size_t>(zz)]) {
+              near_active = true;
+              break;
+            }
+          }
+          if (!near_active) {
+            std::memset(d_slice, 0, static_cast<size_t>(YX));
+            continue;
+          }
+
+          if (r_step == 1) {
+            const uint8_t* __restrict__ s0 = src + iz * YX;
+            const uint8_t* __restrict__ szm = (iz > 0) ? (src + (iz - 1) * YX) : nullptr;
+            const uint8_t* __restrict__ szp = (iz + 1 < Z) ? (src + (iz + 1) * YX) : nullptr;
+            for (int64_t iy = 0; iy < Y; ++iy) {
+              const int64_t row = iy * X;
+              const uint8_t* __restrict__ r0 = s0 + row;
+              const uint8_t* __restrict__ rym = (iy > 0) ? (s0 + (iy - 1) * X) : nullptr;
+              const uint8_t* __restrict__ ryp = (iy + 1 < Y) ? (s0 + (iy + 1) * X) : nullptr;
+              const uint8_t* __restrict__ rzm = szm ? (szm + row) : nullptr;
+              const uint8_t* __restrict__ rzp = szp ? (szp + row) : nullptr;
+              uint8_t* __restrict__ dr = d_slice + row;
+              for (int64_t ix = 0; ix < X; ++ix) {
+                uint8_t v = r0[ix];
+                if (!v && ix > 0) v = r0[ix - 1];
+                if (!v && ix + 1 < X) v = r0[ix + 1];
+                if (!v && rym) v = rym[ix];
+                if (!v && ryp) v = ryp[ix];
+                if (!v && rzm) v = rzm[ix];
+                if (!v && rzp) v = rzp[ix];
+                dr[ix] = v ? 1 : 0;
+              }
+            }
+          } else {
+            // Exact single-pass Manhattan L1 radius = 2 (25-point diamond)
+            for (int64_t iy = 0; iy < Y; ++iy) {
+              uint8_t* __restrict__ dr = d_slice + iy * X;
+              for (int64_t ix = 0; ix < X; ++ix) {
+                uint8_t hit = 0;
+                for (int dz = -2; dz <= 2 && !hit; ++dz) {
+                  const int64_t zz = iz + dz;
+                  if (zz < 0 || zz >= Z || !z_has[static_cast<size_t>(zz)]) continue;
+                  const int rem_y = 2 - std::abs(dz);
+                  const uint8_t* __restrict__ sz_p = src + zz * YX;
+                  for (int dy = -rem_y; dy <= rem_y && !hit; ++dy) {
+                    const int64_t yy = iy + dy;
+                    if (yy < 0 || yy >= Y) continue;
+                    const int rem_x = rem_y - std::abs(dy);
+                    const int64_t x0 = std::max<int64_t>(0, ix - rem_x);
+                    const int64_t x1 = std::min<int64_t>(X - 1, ix + rem_x);
+                    const uint8_t* __restrict__ rp = sz_p + yy * X;
+                    for (int64_t xx = x0; xx <= x1; ++xx) {
+                      if (rp[xx]) {
+                        hit = 1;
+                        break;
+                      }
+                    }
+                  }
+                }
+                dr[ix] = hit;
+              }
+            }
+          }
+        }
+      });
+    }
+
+    std::swap(cur, nxt);
+    rem -= r_step;
+  }
+
+  return cur.to(torch::kBool);
+}
+
 }  // namespace syntx_aot

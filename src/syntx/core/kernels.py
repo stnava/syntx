@@ -11742,3 +11742,193 @@ def rigid_sample_mattes_mi_3d(
     return losses
 
 
+# ---------------------------------------------------------------------------
+# Dual-backend Metal MSL + NVIDIA CUDA NVRTC 3-D L1-diamond binary mask dilation
+# ---------------------------------------------------------------------------
+
+_MSL_DILATE_MASK_3D = r"""
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void dilate_mask_l1_3d(
+    device const uchar* src [[buffer(0)]],
+    device uchar* dst [[buffer(1)]],
+    constant int4& dims [[buffer(2)]],
+    constant int4& cfg [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    // dims = (nx, ny, nz, b_sz), cfg = (r_step, 0, 0, 0)
+    int x = int(gid.x);
+    int y = int(gid.y);
+    int zb = int(gid.z);
+    int nx = dims.x;
+    int ny = dims.y;
+    int nz = dims.z;
+    int b_sz = dims.w;
+    if (x >= nx || y >= ny || zb >= nz * b_sz) return;
+
+    int b = zb / nz;
+    int z = zb - b * nz;
+    long yx = long(ny) * long(nx);
+    long base = long(b) * long(nz) * yx;
+    long idx = base + long(z) * yx + long(y) * long(nx) + long(x);
+
+    int r = cfg.x;
+    uchar hit = src[idx];
+    if (!hit) {
+        if (r == 1) {
+            if (x > 0 && src[idx - 1]) hit = 1;
+            else if (x + 1 < nx && src[idx + 1]) hit = 1;
+            else if (y > 0 && src[idx - nx]) hit = 1;
+            else if (y + 1 < ny && src[idx + nx]) hit = 1;
+            else if (z > 0 && src[idx - yx]) hit = 1;
+            else if (z + 1 < nz && src[idx + yx]) hit = 1;
+        } else {
+            for (int dz = -r; dz <= r && !hit; ++dz) {
+                int zz = z + dz;
+                if (zz < 0 || zz >= nz) continue;
+                int rem_y = r - (dz < 0 ? -dz : dz);
+                long z_off = base + long(zz) * yx;
+                for (int dy = -rem_y; dy <= rem_y && !hit; ++dy) {
+                    int yy = y + dy;
+                    if (yy < 0 || yy >= ny) continue;
+                    int rem_x = rem_y - (dy < 0 ? -dy : dy);
+                    int x0 = x - rem_x;
+                    int x1 = x + rem_x;
+                    if (x0 < 0) x0 = 0;
+                    if (x1 >= nx) x1 = nx - 1;
+                    long row = z_off + long(yy) * long(nx);
+                    for (int xx = x0; xx <= x1; ++xx) {
+                        if (src[row + xx]) {
+                            hit = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dst[idx] = hit ? 1 : 0;
+}
+"""
+
+_CUDA_DILATE_MASK_3D = r"""
+extern "C" __global__ void dilate_mask_l1_3d(
+    const unsigned char* __restrict__ src,
+    unsigned char* __restrict__ dst,
+    int nx,
+    int ny,
+    int nz,
+    int b_sz,
+    int r_step
+) {
+    long long yx = (long long)ny * (long long)nx;
+    int zb_tot = nz * b_sz;
+    for (int zb = (int)blockIdx.z * (int)blockDim.z + (int)threadIdx.z;
+         zb < zb_tot;
+         zb += (int)gridDim.z * (int)blockDim.z) {
+        int b = zb / nz;
+        int z = zb - b * nz;
+        long long base = (long long)b * (long long)nz * yx;
+        for (int y = (int)blockIdx.y * (int)blockDim.y + (int)threadIdx.y;
+             y < ny;
+             y += (int)gridDim.y * (int)blockDim.y) {
+            int x = (int)blockIdx.x * (int)blockDim.x + (int)threadIdx.x;
+            if (x >= nx) continue;
+            long long idx = base + (long long)z * yx + (long long)y * (long long)nx + (long long)x;
+            unsigned char hit = src[idx];
+            if (!hit) {
+                if (r_step == 1) {
+                    if (x > 0 && src[idx - 1]) hit = 1;
+                    else if (x + 1 < nx && src[idx + 1]) hit = 1;
+                    else if (y > 0 && src[idx - nx]) hit = 1;
+                    else if (y + 1 < ny && src[idx + nx]) hit = 1;
+                    else if (z > 0 && src[idx - yx]) hit = 1;
+                    else if (z + 1 < nz && src[idx + yx]) hit = 1;
+                } else {
+                    for (int dz = -r_step; dz <= r_step && !hit; ++dz) {
+                        int zz = z + dz;
+                        if (zz < 0 || zz >= nz) continue;
+                        int rem_y = r_step - (dz < 0 ? -dz : dz);
+                        long long z_off = base + (long long)zz * yx;
+                        for (int dy = -rem_y; dy <= rem_y && !hit; ++dy) {
+                            int yy = y + dy;
+                            if (yy < 0 || yy >= ny) continue;
+                            int rem_x = rem_y - (dy < 0 ? -dy : dy);
+                            int x0 = x - rem_x;
+                            int x1 = x + rem_x;
+                            if (x0 < 0) x0 = 0;
+                            if (x1 >= nx) x1 = nx - 1;
+                            long long row = z_off + (long long)yy * (long long)nx;
+                            for (int xx = x0; xx <= x1; ++xx) {
+                                if (src[row + xx]) {
+                                    hit = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            dst[idx] = hit ? 1 : 0;
+        }
+    }
+}
+"""
+
+
+def fused_dilate_mask_l1_3d(mask_4d: torch.Tensor, radius: int) -> Optional[torch.Tensor]:
+    """Single-pass ``r <= 2`` (or multi-pass ``r > 2``) binary 3-D L1-diamond dilation on MPS and CUDA.
+
+    Operates directly on 1-byte ``uint8`` masks (4x lower DRAM traffic than float32 ``F.conv3d``)
+    and bypasses ``MPSGraph`` 3-D convolution lowering overhead while remaining 100% bitwise
+    identical to repeated 6-neighbor dilation across CPU, Apple MPS, and NVIDIA CUDA.
+    """
+    r_rem = int(radius)
+    if mask_4d.ndim != 4 or r_rem <= 0 or mask_4d.numel() == 0:
+        return None
+    dev = mask_4d.device
+    use_mps = has_mps_shader_backend(dev)
+    use_cuda = (not use_mps) and has_cuda_nvrtc_backend(dev)
+    if not (use_mps or use_cuda):
+        return None
+
+    cuda_fn = None
+    if use_cuda:
+        cuda_fn = _get_cuda_kernel("dilate_mask_3d", _CUDA_DILATE_MASK_3D, "dilate_mask_l1_3d", dev)
+        if cuda_fn is None:
+            return None
+
+    b_sz, nz, ny, nx = (int(d) for d in mask_4d.shape)
+    cur = mask_4d.to(torch.uint8)
+    if not cur.is_contiguous():
+        cur = cur.contiguous()
+    nxt = torch.empty_like(cur)
+
+    if use_mps:
+        lib = _get_msl_lib("dilate_mask_3d", _MSL_DILATE_MASK_3D)
+        dims_t = _cached_int4(dev, nx, ny, nz, b_sz)
+        while r_rem > 0:
+            r_step = 2 if r_rem >= 2 else 1
+            cfg_t = _cached_int4(dev, r_step, 0, 0, 0)
+            lib.dilate_mask_l1_3d(cur, nxt, dims_t, cfg_t, threads=(nx, ny, nz * b_sz))
+            cur, nxt = nxt, cur
+            r_rem -= r_step
+    else:
+        gx = _ceil_div(nx, 8)
+        gy = min(_ceil_div(ny, 8), 65535)
+        gz = min(_ceil_div(nz * b_sz, 4), 65535)
+        while r_rem > 0:
+            r_step = 2 if r_rem >= 2 else 1
+            cuda_fn(
+                grid=(gx, gy, gz),
+                block=(8, 8, 4),
+                args=[cur, nxt, int(nx), int(ny), int(nz), int(b_sz), int(r_step)],
+            )
+            cur, nxt = nxt, cur
+            r_rem -= r_step
+
+    return cur.to(torch.bool)
+
+
+

@@ -688,3 +688,102 @@ def test_joint_label_fusion_sparse_xidx_parity(r_search: int, patch_norm: bool):
         np.testing.assert_allclose(res_aot["frac_shifted"], res_ref["frac_shifted"], atol=1e-7)
     for cid, p_img in res_ref["probability_images"].items():
         assert np.max(np.abs(res_aot["probability_images"][cid].numpy() - p_img.numpy())) < 1e-5
+
+
+def test_anderson_invert_loop_3d_cpu_parity_and_determinism():
+    """Verify AOT C++17 anderson_invert_loop_3d_cpu parity vs PyTorch fallback across physical
+    oblique/RPI and normalized modes, B=1/2, m=2/5, float32/float64, check_interval/check_after,
+    stationary_boundary, idempotent zero-step exit, and 0.0 multi-thread drift."""
+    from syntx.core.inverse import update_inverse_field_nd_anderson
+
+    torch.manual_seed(20261221)
+    raw_u = torch.randn(2, 18, 20, 22, 3, dtype=torch.float32) * 0.45
+    u_smooth = separable_gaussian_3d(raw_u, sigma=2.2)
+    u_smooth[:, 0] = u_smooth[:, -1] = 0.0
+    u_smooth[:, :, 0] = u_smooth[:, :, -1] = 0.0
+    u_smooth[:, :, :, 0] = u_smooth[:, :, :, -1] = 0.0
+    sp = (0.9, 1.1, 1.3)
+    orig = (-5.0, 3.0, 2.0)
+    D = _oblique_direction_3d()
+
+    # 1. Physical oblique float32 (B=2, m=5, check_interval=3) and float64 (B=1, m=3)
+    for dt_t, batch_slice, m_val, ci, ca, stat_b in [
+        (torch.float32, slice(0, 2), 5, 3, None, True),
+        (torch.float32, slice(0, 1), 2, 1, 3, False),
+        (torch.float32, slice(0, 1), 5, 0, None, True),
+        (torch.float64, slice(0, 1), 3, 2, None, True),
+    ]:
+        u_in = u_smooth[batch_slice].to(dt_t)
+        st_ref: dict = {}
+        st_aot: dict = {}
+        prev = set_aot_enabled(False)
+        try:
+            v_ref = update_inverse_field_nd_anderson(
+                u_in, None, steps=12, m=m_val, spacing=sp, origin=orig, direction=D,
+                check_interval=ci, check_after=ca, stationary_boundary=stat_b, stats=st_ref,
+            )
+        finally:
+            set_aot_enabled(prev)
+        v_aot = update_inverse_field_nd_anderson(
+            u_in, None, steps=12, m=m_val, spacing=sp, origin=orig, direction=D,
+            check_interval=ci, check_after=ca, stationary_boundary=stat_b, stats=st_aot,
+        )
+        assert st_aot["converged"] == st_ref["converged"]
+        assert st_aot["steps"] == st_ref["steps"]
+        tol = 2e-5 if dt_t == torch.float32 else 1e-11
+        assert float((v_aot - v_ref).abs().max().item()) < tol
+
+    # 2. Normalized [-1, 1] mode
+    u_norm = u_smooth[:1] * 0.05
+    st_ref, st_aot = {}, {}
+    prev = set_aot_enabled(False)
+    try:
+        v_ref_n = update_inverse_field_nd_anderson(u_norm, None, steps=10, m=4, stats=st_ref)
+    finally:
+        set_aot_enabled(prev)
+    v_aot_n = update_inverse_field_nd_anderson(u_norm, None, steps=10, m=4, stats=st_aot)
+    assert st_aot == st_ref
+    assert float((v_aot_n - v_ref_n).abs().max().item()) < 2e-5
+
+    # 3. Idempotent zero-step exit when already converged
+    st_idem: dict = {}
+    v_idem = update_inverse_field_nd_anderson(
+        u_smooth[:1], v_aot.to(torch.float32) if v_aot.shape[0] == 1 else v_ref[:1],
+        steps=10, m=5, spacing=sp, origin=orig, direction=D,
+        max_error_threshold=10.0, mean_error_threshold=10.0, stats=st_idem,
+    )
+    assert st_idem["converged"] is True
+    assert st_idem["steps"] == 0
+
+    # 4. Zero multi-thread drift (1 vs 4 threads)
+    prev_th = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        v_t1 = update_inverse_field_nd_anderson(u_smooth[:1], None, steps=8, m=5, spacing=sp, origin=orig, direction=D)
+        torch.set_num_threads(min(4, max(prev_th, 2)))
+        v_t4 = update_inverse_field_nd_anderson(u_smooth[:1], None, steps=8, m=5, spacing=sp, origin=orig, direction=D)
+    finally:
+        torch.set_num_threads(prev_th)
+    assert torch.equal(v_t1, v_t4)
+
+
+def test_export_ants_displacement_field_zero_transpose_parity():
+    """Verify optimized export_ants_displacement_field matches exact ITK axis/component reversal."""
+    from syntx.spatial import export_ants_displacement_field
+
+    rng = np.random.default_rng(777)
+    arr3 = rng.standard_normal((12, 14, 16, 3)).astype(np.float32)
+    ref3 = np.ascontiguousarray(np.transpose(arr3, (2, 1, 0, 3))[..., ::-1])
+    img3_np = export_ants_displacement_field(arr3, origin=(1.0, 2.0, 3.0), spacing=(1.1, 1.2, 1.3))
+    img3_cpu = export_ants_displacement_field(torch.from_numpy(arr3), origin=(1.0, 2.0, 3.0), spacing=(1.1, 1.2, 1.3))
+    assert np.array_equal(img3_np.numpy(), ref3)
+    assert np.array_equal(img3_cpu.numpy(), ref3)
+    if torch.backends.mps.is_available():
+        img3_mps = export_ants_displacement_field(torch.from_numpy(arr3).to("mps"), origin=(1.0, 2.0, 3.0), spacing=(1.1, 1.2, 1.3))
+        assert np.array_equal(img3_mps.numpy(), ref3)
+
+    arr2 = rng.standard_normal((10, 12, 2)).astype(np.float32)
+    ref2 = np.ascontiguousarray(np.transpose(arr2, (1, 0, 2))[..., ::-1])
+    img2_cpu = export_ants_displacement_field(torch.from_numpy(arr2), origin=(1.0, 2.0), spacing=(1.1, 1.2))
+    assert np.array_equal(img2_cpu.numpy(), ref2)
+

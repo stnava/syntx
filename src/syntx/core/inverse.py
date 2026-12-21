@@ -875,6 +875,42 @@ def update_inverse_field_nd_anderson(
         has_gpu_kernel_backend,
     )
 
+    if (
+        dim == 3
+        and smoothing_sigma <= 0.0
+        and 1 <= int(m) <= 5
+        and device.type == "cpu"
+        and not has_gpu_kernel_backend(device)
+        and dtype in (torch.float32, torch.float64)
+        and not (W_disp.requires_grad and torch.is_grad_enabled())
+    ):
+        from .._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            ci_val = int(check_interval) if check_interval is not None else 0
+            ca_val = int(check_after) if check_after is not None else -1
+            v_aot, st_used, conv_flag = _c.anderson_invert_loop_3d_cpu(
+                W_disp,
+                W_inv_disp,
+                X_phys if use_physical else identity,
+                inv_scale_vec3,
+                M_norm if use_physical else None,
+                b_norm if use_physical else None,
+                bool(use_physical),
+                int(steps),
+                int(m),
+                float(max_error_threshold),
+                float(mean_error_threshold),
+                ci_val,
+                ca_val,
+                bool(stationary_boundary),
+            )
+            if stats is not None:
+                stats["steps"] = int(st_used)
+                stats["converged"] = bool(conv_flag)
+            return torch.movedim(v_aot, -1, 1) if channels_first else v_aot
+
     use_gpu_inv3d = (
         dim == 3
         and dtype == torch.float32
@@ -1120,7 +1156,6 @@ def update_inverse_field_nd_anderson(
                     (iteration + 1 < steps)
                     and n_vox_total >= 4_194_304
                     and B == 1
-                    and (should_check or not can_converge)
                 )
                 c_res = fused_inverse_residual_3d(
                     W_disp_c,
@@ -1139,7 +1174,38 @@ def update_inverse_field_nd_anderson(
                 e_c, sn_c, st_c = c_res
                 residual_aa = st_c[:, 0]
                 if try_reuse:
-                    if bool((residual_aa <= residual_fp * 1.21).item()):
+                    acc_vec = residual_aa <= residual_fp * 1.21
+                    if should_check or not can_converge:
+                        is_frozen = False
+                        is_acc = bool(acc_vec.item())
+                    else:
+                        flags_r = torch.stack(
+                            [acc_vec.reshape(()), done_next.reshape(())]
+                        ).tolist()
+                        is_acc = bool(flags_r[0])
+                        is_frozen = bool(flags_r[1])
+                    if is_frozen:
+                        del v_candidate, g_k
+                        done = done_next
+                        if checks_on or first_check is not None:
+                            for _it_f in range(iteration + 1, steps):
+                                _sc_f = (
+                                    (checks_on and ((_it_f + 1) % check_interval == 0 or _it_f == steps - 1))
+                                    if first_check is None
+                                    else (
+                                        _it_f + 1 == first_check
+                                        or (checks_on and _it_f + 1 > first_check and (_it_f + 1 - first_check) % check_interval == 0)
+                                        or _it_f == steps - 1
+                                    )
+                                )
+                                if _sc_f:
+                                    converged = True
+                                    steps_taken = int(conv_step.item())
+                                    break
+                            if converged:
+                                break
+                        continue
+                    if is_acc:
                         v_k = v_candidate
                         cached_next = (
                             e_c,

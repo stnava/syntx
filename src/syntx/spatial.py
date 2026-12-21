@@ -245,11 +245,13 @@ def export_ants_displacement_field(
         dim = int(t.shape[-1])
         while t.ndim > (dim + 1) and t.shape[0] == 1:
             t = t[0]
-        if dim == 2 and t.ndim == 3:
-            t = t.permute(1, 0, 2)
-        elif dim == 3 and t.ndim == 4:
-            t = t.permute(2, 1, 0, 3)
-        disp_xyz = torch.flip(t, dims=[-1]).contiguous().cpu().numpy()
+        if dim in (2, 3) and t.ndim == dim + 1:
+            # Store C-contiguous (dim, *spatial_zyx) with reversed components so disp_xyz.T
+            # is already C-contiguous when ants.from_numpy runs data.T.copy(order='C').
+            buf = torch.flip(t, dims=[-1]).movedim(-1, 0).contiguous().cpu().numpy()
+            disp_xyz = buf.T
+        else:
+            disp_xyz = torch.flip(t, dims=[-1]).contiguous().cpu().numpy()
     else:
         disp_np = _to_numpy(disp)
         dim = disp_np.shape[-1]
@@ -257,13 +259,10 @@ def export_ants_displacement_field(
         while disp_np.ndim > (dim + 1) and disp_np.shape[0] == 1:
             disp_np = disp_np[0]
 
-        if dim == 2:
-            disp_np = np.transpose(disp_np, (1, 0, 2))
-        elif dim == 3:
-            disp_np = np.transpose(disp_np, (2, 1, 0, 3))
-
-        # Reverse vector components from PyTorch ZYX order [v_z, v_y, v_x] to ITK XYZ order [v_x, v_y, v_z]
-        disp_xyz = np.ascontiguousarray(disp_np[..., ::-1])
+        if dim in (2, 3) and disp_np.ndim == dim + 1:
+            disp_xyz = np.ascontiguousarray(np.moveaxis(disp_np[..., ::-1], -1, 0)).T
+        else:
+            disp_xyz = np.ascontiguousarray(disp_np[..., ::-1])
 
     return ants.from_numpy(
         disp_xyz,

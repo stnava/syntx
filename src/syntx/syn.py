@@ -461,7 +461,7 @@ class SyNTo(nn.Module):
         (``syntx.syn`` converts its variance-convention flow_sigma / total_sigma to these.)
     transform_type : {'Affine', 'Rigid', 'Translation'}, default 'Affine'
         The linear part.
-    inverse_method : {'anderson', 'fixed_point'}, default 'anderson'
+    inverse_method : {'anderson', 'hybrid_lm', 'fixed_point'}, default 'anderson'
     inverse_steps : int, default 30
         Iterations of the final inverse solve.
     in_loop_inv_steps : int, default 6
@@ -3685,7 +3685,7 @@ def registration(
 
     Inverse
     -------
-    inverse_method : {'anderson', 'fixed_point'}, default 'anderson'
+    inverse_method : {'anderson', 'hybrid_lm', 'fixed_point'}, default 'anderson'
         Solver for the inverse of each half field.
     inverse_steps : int, default 30
         Iterations of the final inverse solve.
