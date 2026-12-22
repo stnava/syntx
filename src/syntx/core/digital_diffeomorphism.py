@@ -997,9 +997,9 @@ def _build_sparse_dual_fd_stencil(
             for ax in range(dim)
         ]
     combined_slots.append(sten_in_act)
-    from .kernels import has_gpu_kernel_backend
+    from .kernels import dd_fused_kernels_ready
 
-    if dim == 3 and dtype == torch.float32 and has_gpu_kernel_backend(device):
+    if dim == 3 and dtype == torch.float32 and dd_fused_kernels_ready(device):
         def _to_act_i32(t_idx: torch.Tensor) -> torch.Tensor:
             return torch.where(t_idx < k_act, t_idx, -1).to(torch.int32)
 
@@ -1715,7 +1715,7 @@ def _unfold_field_adaptive_smooth(
             u_cur.reshape(-1, dim)[act_flat] - orig_flat[act_flat]
         ).contiguous()
 
-        from .kernels import has_gpu_kernel_backend
+        from .kernels import dd_fused_kernels_ready
 
         strict_ice_u = float(ice_tol) if ice_strict_tol is None else float(ice_strict_tol)
         if use_partner:
@@ -1724,7 +1724,7 @@ def _unfold_field_adaptive_smooth(
             X_ice = X_flat[ice_flat].contiguous()
             u_ice_base = u_cur.reshape(-1, dim)[ice_flat].clone().contiguous()
             use_gpu_partner_ice = (
-                dim == 3 and dtype == torch.float32 and has_gpu_kernel_backend(device)
+                dim == 3 and dtype == torch.float32 and dd_fused_kernels_ready(device)
             )
             if use_gpu_partner_ice:
                 ice_act_i32 = torch.arange(ice_flat.shape[0], device=device, dtype=torch.int32)
@@ -1768,7 +1768,7 @@ def _unfold_field_adaptive_smooth(
         ever_done_u = torch.tensor(False, device=device, dtype=torch.bool)
         jac_fl_t = float(jac_floor)
 
-        use_fused_hinge_u = dtype == torch.float32 and has_gpu_kernel_backend(device)
+        use_fused_hinge_u = dtype == torch.float32 and dd_fused_kernels_ready(device)
         if use_fused_hinge_u:
             from .kernels import FusedDDHingeLSE1D
 
@@ -2333,9 +2333,9 @@ def _prepare_chord_eval_split(
         "w_sa": w_sa,
     }
     if len(spatial) == 3 and dtype == torch.float32:
-        from .kernels import has_gpu_kernel_backend
+        from .kernels import dd_fused_kernels_ready
 
-        if has_gpu_kernel_backend(u_self_flat.device):
+        if dd_fused_kernels_ready(u_self_flat.device):
             plan["mov_act_i32"] = mov_act_idx.to(torch.int32).contiguous()
             plan["mov_batch_i32"] = mov_batch.to(torch.int32).contiguous()
             plan["u_other_flat_c"] = u_other_flat if u_other_flat.is_contiguous() else u_other_flat.contiguous()
@@ -2715,8 +2715,8 @@ def _joint_symmetric_shell_polish(
         lr_p = lr_base * (1.10 if p_idx >= 2 else 1.0)
         anc_f_w = 0.20 * float(anchor_weight)
 
-        from .kernels import has_gpu_kernel_backend as _has_gkb_j
-        use_fused_hinge_j = dtype == torch.float32 and _has_gkb_j(device)
+        from .kernels import dd_fused_kernels_ready as _dd_ready_j
+        use_fused_hinge_j = dtype == torch.float32 and _dd_ready_j(device)
         if use_fused_hinge_j:
             from .kernels import FusedDDHingeLSE1D
 

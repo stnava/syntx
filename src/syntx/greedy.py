@@ -429,8 +429,27 @@ class GreedyRegistrationModel(nn.Module):
         mode = 'trilinear' if dim == 3 else 'bilinear'
 
         # Local helper: smooth a last-channel field [B, *spatial, dim] with 1-D Gaussians.
-        # Encapsulates the channel-first permutation required by _separable_1d_filter.
+        # On 3-D float32 GPU tensors, dispatches directly to fused_separable_gaussian_3d (zero
+        # movedim copies); on 3-D CPU tensors, dispatches to AOT SIMD separable_gaussian_3d_fwd.
         def smooth_field(f, gaussians):
+            if dim == 3 and f.ndim == 5 and not (f.requires_grad and torch.is_grad_enabled()):
+                if f.dtype == torch.float32:
+                    from .core.kernels import fused_separable_gaussian_3d, has_gpu_kernel_backend
+
+                    if has_gpu_kernel_backend(f.device):
+                        fast_gpu = fused_separable_gaussian_3d(
+                            f, gaussians, channels_last=True, mode="zeros"
+                        )
+                        if fast_gpu is not None:
+                            return fast_gpu
+                if f.device.type == "cpu" and f.dtype in (torch.float32, torch.float64):
+                    from ._aot import get_aot_ext
+
+                    _c = get_aot_ext()
+                    if _c is not None:
+                        return _c.separable_gaussian_3d_fwd(
+                            f, gaussians[0], gaussians[1], gaussians[2], True, 1
+                        )
             return _separable_1d_filter(torch.movedim(f, -1, 1), gaussians).movedim(1, -1)
 
         sp_f, orig_f, dir_f = resolve_required_image_geometry(

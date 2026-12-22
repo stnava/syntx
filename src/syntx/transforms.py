@@ -884,6 +884,8 @@ def _write_ants_images_fast(
     """
     import ants
     from concurrent.futures import ThreadPoolExecutor
+    import threading
+    import uuid
     import zlib
 
     valid = [(img, str(p)) for img, p in items if img is not None and p]
@@ -895,14 +897,27 @@ def _write_ants_images_fast(
         return
 
     gz_jobs: list[tuple[str, str]] = []
-    for img, p in valid:
-        n_vox = int(np.prod(getattr(img, "shape", (1,))))
-        if p.endswith(".nii.gz") and n_vox >= 65_536:
-            tmp_nii = f"{p[:-7]}.tmp_{os.getpid()}_{id(img)}.nii"
-            ants.image_write(img, tmp_nii)
-            gz_jobs.append((tmp_nii, p))
-        else:
-            ants.image_write(img, p)
+    try:
+        for img, p in valid:
+            parent = os.path.dirname(p)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            n_vox = int(np.prod(getattr(img, "shape", (1,))))
+            if p.endswith(".nii.gz") and n_vox >= 65_536:
+                tag = f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:8]}"
+                tmp_nii = f"{p[:-7]}.tmp_{tag}.nii"
+                ants.image_write(img, tmp_nii)
+                gz_jobs.append((tmp_nii, p))
+            else:
+                ants.image_write(img, p)
+    except Exception:
+        for tmp_nii, _ in gz_jobs:
+            if os.path.exists(tmp_nii):
+                try:
+                    os.remove(tmp_nii)
+                except OSError:
+                    pass
+        raise
 
     if not gz_jobs:
         return
@@ -915,7 +930,8 @@ def _write_ants_images_fast(
 
     def _compress_one(job: tuple[str, str], max_chunk_workers: int = 1) -> None:
         src_nii, dst_gz = job
-        tmp_gz = f"{dst_gz}.tmp_{os.getpid()}"
+        tag = f"{os.getpid()}_{threading.get_ident()}_{uuid.uuid4().hex[:8]}"
+        tmp_gz = f"{dst_gz}.tmp_{tag}"
         try:
             file_sz = os.path.getsize(src_nii)
             if max_chunk_workers > 1 and file_sz >= 8 * 1024 * 1024:
@@ -1097,7 +1113,9 @@ def _pad_mirror_2_3d(x: torch.Tensor) -> torch.Tensor:
 
 def _bspline_prefilter_and_pad_5d(t_bcdhw: torch.Tensor) -> torch.Tensor:
     """Compute cubic B-spline coefficients on ``(B, C, Z, Y, X)`` and mirror-pad by 2 voxels."""
-    if t_bcdhw.dtype in (torch.float32, torch.float64):
+    # On NVIDIA CUDA, ``bspline_prefilter_3d_iir_cuda`` currently bounces through CPU, so keep
+    # CUDA tensors on GPU via the 3 batched cuBLAS matmuls below.
+    if t_bcdhw.dtype in (torch.float32, torch.float64) and t_bcdhw.device.type != "cuda":
         from ._aot import get_aot_ext
 
         _c = get_aot_ext()

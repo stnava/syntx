@@ -993,6 +993,7 @@ def update_inverse_field_nd_anderson(
         return error, scaled_norm, max_err, mean_err, residual_fp, None
 
     def _finish_fp_step(v_curr, error, scaled_norm, max_err, iteration, stats_3d=None, r_diff_buf=None):
+        nonlocal ones_b
         epsilon = 0.75 if iteration == 0 else 0.5
         if use_gpu_inv3d and stats_3d is not None and smoothing_sigma <= 0.0:
             fp_res = fused_inverse_fp_step_3d(
@@ -1007,6 +1008,8 @@ def update_inverse_field_nd_anderson(
             )
             if fp_res is not None:
                 return fp_res[0], True
+        if ones_b is None:
+            ones_b = torch.ones(bshape, device=device, dtype=dtype)
         clip_threshold = (epsilon * max_err).reshape(bshape)
         clip_scale = torch.where(
             scaled_norm > clip_threshold,
@@ -1024,8 +1027,11 @@ def update_inverse_field_nd_anderson(
         if smoothing_sigma > 0.0:
             v_new = separable_gaussian_filter(v_new, smoothing_sigma)     # sigma in voxels
 
-        if boundary_mask is not None:
-            v_new.mul_(boundary_mask)
+        if stationary_boundary:
+            if boundary_mask is not None:
+                v_new.mul_(boundary_mask)
+            else:
+                _zero_rim_3d_inplace(v_new)
         return v_new, False
 
     v_k = -W_disp.clone() if W_inv_disp is None else W_inv_disp.clone()
@@ -1151,6 +1157,7 @@ def update_inverse_field_nd_anderson(
                 else:
                     _zero_rim_3d_inplace(v_candidate)
 
+            c_res = None
             if use_gpu_inv3d:
                 try_reuse = (
                     (iteration + 1 < steps)
@@ -1170,7 +1177,11 @@ def update_inverse_field_nd_anderson(
                     err_buf=err_scratch if try_reuse else None,
                     sn_buf=sn_scratch if try_reuse else None,
                 )
-                assert c_res is not None
+                if c_res is None:
+                    use_gpu_inv3d = False
+                    if W_disp_cf is None:
+                        W_disp_cf = torch.movedim(W_disp_c, -1, 1).contiguous()
+            if c_res is not None:
                 e_c, sn_c, st_c = c_res
                 residual_aa = st_c[:, 0]
                 if try_reuse:
@@ -1498,7 +1509,11 @@ def update_inverse_field_nd(
                 error, scaled_norm, stats_3d = res_3d
                 max_err = stats_3d[:, 1]
                 mean_err = stats_3d[:, 2] if can_converge else None
+            else:
+                use_gpu_fp3d = False
         if stats_3d is None:
+            if W_disp_cf is None:
+                W_disp_cf = torch.movedim(W_disp_c if W_disp_c is not None else W_disp, -1, 1).contiguous()
             if use_physical:
                 coords_norm = physical_disp_to_normalized_fast(X_phys, v_k, M_norm, b_norm)
                 forward_at_inv = sample_field_cf(W_disp_cf, coords_norm)
@@ -1544,15 +1559,18 @@ def update_inverse_field_nd(
                 stationary_boundary=stationary_boundary,
                 g_out=v_k if can_write_inplace else None,
             )
-            assert fp_res is not None
-            g_k = fp_res[0]
-            del scaled_norm, error
-            if not can_write_inplace:
-                torch.where(done_next.reshape(bshape), v_k, g_k, out=v_k)
-            del g_k
-            done = done_next
-            continue
+            if fp_res is not None:
+                g_k = fp_res[0]
+                del scaled_norm, error
+                if not can_write_inplace:
+                    torch.where(done_next.reshape(bshape), v_k, g_k, out=v_k)
+                del g_k
+                done = done_next
+                continue
+            use_gpu_fp3d = False
 
+        if ones_b is None:
+            ones_b = torch.ones(bshape, device=device, dtype=dtype)
         clip_threshold = (epsilon * max_err).reshape(bshape)
         clip_scale = torch.where(
             scaled_norm > clip_threshold,
@@ -1569,8 +1587,16 @@ def update_inverse_field_nd(
 
         if smoothing_sigma > 0.0:
             g_k = separable_gaussian_filter(g_k, smoothing_sigma)
-        if boundary_mask is not None:
-            g_k.mul_(boundary_mask)
+        if stationary_boundary:
+            if boundary_mask is not None:
+                g_k.mul_(boundary_mask)
+            elif dim == 3:
+                g_k[:, 0, :, :, :] = 0.0
+                g_k[:, -1, :, :, :] = 0.0
+                g_k[:, :, 0, :, :] = 0.0
+                g_k[:, :, -1, :, :] = 0.0
+                g_k[:, :, :, 0, :] = 0.0
+                g_k[:, :, :, -1, :] = 0.0
 
         if B == 1 and (should_check or not can_converge):
             v_k.copy_(g_k)

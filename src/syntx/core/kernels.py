@@ -16,6 +16,7 @@ from collections import OrderedDict
 import logging
 import math
 import os
+import threading
 from typing import Optional, Sequence, Tuple
 
 import numpy as np
@@ -24,11 +25,15 @@ import torch.nn.functional as F
 
 _logger = logging.getLogger(__name__)
 
+_CACHE_LOCK = threading.Lock()
 _MSL_LIBRARY_CACHE: dict[str, object] = {}
+_MPS_SHADER_FAILED: bool = False
+_MPS_SHADER_WARNED: bool = False
 _CUDA_KERNEL_CACHE: dict[tuple[str, str], object] = {}
 _CONST_INT4_CACHE: OrderedDict[tuple[str, int, int, int, int], torch.Tensor] = OrderedDict()
 _CONST_FLOAT4_CACHE: OrderedDict[tuple[str, float, float, float, float], torch.Tensor] = OrderedDict()
 _ZERO_VEC3_CACHE: dict[str, torch.Tensor] = {}
+_EYE3_CACHE: dict[str, torch.Tensor] = {}
 _GRAM_GATHER_IDX_CACHE: dict[tuple[str, int], torch.Tensor] = {}
 _DISABLE_CUSTOM_KERNELS: bool = os.environ.get("SYNTX_DISABLE_CUSTOM_KERNELS", "0") == "1"
 _CUDA_NVRTC_FAILED: bool = False
@@ -37,56 +42,69 @@ _CUDA_NVRTC_WARNED: bool = False
 
 def _cached_int4(dev: torch.device, a: int, b: int, c: int, d: int) -> torch.Tensor:
     key = (str(dev), int(a), int(b), int(c), int(d))
-    t = _CONST_INT4_CACHE.get(key)
-    if t is not None:
-        _CONST_INT4_CACHE.move_to_end(key)
+    with _CACHE_LOCK:
+        t = _CONST_INT4_CACHE.get(key)
+        if t is not None:
+            _CONST_INT4_CACHE.move_to_end(key)
+            return t
+        if len(_CONST_INT4_CACHE) >= 2048:
+            _CONST_INT4_CACHE.popitem(last=False)
+        t = torch.tensor([int(a), int(b), int(c), int(d)], device=dev, dtype=torch.int32)
+        _CONST_INT4_CACHE[key] = t
         return t
-    if len(_CONST_INT4_CACHE) >= 2048:
-        _CONST_INT4_CACHE.popitem(last=False)
-    t = torch.tensor([int(a), int(b), int(c), int(d)], device=dev, dtype=torch.int32)
-    _CONST_INT4_CACHE[key] = t
-    return t
 
 
 def _cached_float4(dev: torch.device, a: float, b: float, c: float, d: float) -> torch.Tensor:
     key = (str(dev), float(a), float(b), float(c), float(d))
-    t = _CONST_FLOAT4_CACHE.get(key)
-    if t is not None:
-        _CONST_FLOAT4_CACHE.move_to_end(key)
+    with _CACHE_LOCK:
+        t = _CONST_FLOAT4_CACHE.get(key)
+        if t is not None:
+            _CONST_FLOAT4_CACHE.move_to_end(key)
+            return t
+        if len(_CONST_FLOAT4_CACHE) >= 2048:
+            _CONST_FLOAT4_CACHE.popitem(last=False)
+        t = torch.tensor([float(a), float(b), float(c), float(d)], device=dev, dtype=torch.float32)
+        _CONST_FLOAT4_CACHE[key] = t
         return t
-    if len(_CONST_FLOAT4_CACHE) >= 2048:
-        _CONST_FLOAT4_CACHE.popitem(last=False)
-    t = torch.tensor([float(a), float(b), float(c), float(d)], device=dev, dtype=torch.float32)
-    _CONST_FLOAT4_CACHE[key] = t
-    return t
 
 
 def _cached_zero_vec3(dev: torch.device) -> torch.Tensor:
     key = str(dev)
-    t = _ZERO_VEC3_CACHE.get(key)
-    if t is not None:
+    with _CACHE_LOCK:
+        t = _ZERO_VEC3_CACHE.get(key)
+        if t is None:
+            t = torch.zeros((3,), device=dev, dtype=torch.float32)
+            _ZERO_VEC3_CACHE[key] = t
         return t
-    t = torch.zeros((3,), device=dev, dtype=torch.float32)
-    _ZERO_VEC3_CACHE[key] = t
-    return t
+
+
+def _cached_eye3(dev: torch.device) -> torch.Tensor:
+    key = str(dev)
+    with _CACHE_LOCK:
+        t = _EYE3_CACHE.get(key)
+        if t is None:
+            t = torch.eye(3, device=dev, dtype=torch.float32).contiguous()
+            _EYE3_CACHE[key] = t
+        return t
 
 
 def _get_gram_gather_idx(dev: torch.device, n_cols: int) -> torch.Tensor:
     key = (str(dev), int(n_cols))
-    t = _GRAM_GATHER_IDX_CACHE.get(key)
-    if t is not None:
+    with _CACHE_LOCK:
+        t = _GRAM_GATHER_IDX_CACHE.get(key)
+        if t is not None:
+            return t
+        idx_mat = [[0] * n_cols for _ in range(n_cols)]
+        k = 0
+        for i in range(n_cols):
+            for j in range(i, n_cols):
+                idx_mat[i][j] = 5 + k
+                idx_mat[j][i] = 5 + k
+                k += 1
+        flat = [idx_mat[i][j] for i in range(n_cols) for j in range(n_cols)]
+        t = torch.tensor(flat, device=dev, dtype=torch.long)
+        _GRAM_GATHER_IDX_CACHE[key] = t
         return t
-    idx_mat = [[0] * n_cols for _ in range(n_cols)]
-    k = 0
-    for i in range(n_cols):
-        for j in range(i, n_cols):
-            idx_mat[i][j] = 5 + k
-            idx_mat[j][i] = 5 + k
-            k += 1
-    flat = [idx_mat[i][j] for i in range(n_cols) for j in range(n_cols)]
-    t = torch.tensor(flat, device=dev, dtype=torch.long)
-    _GRAM_GATHER_IDX_CACHE[key] = t
-    return t
 
 
 def _custom_kernels_disabled() -> bool:
@@ -99,7 +117,7 @@ def _ceil_div(a: int, b: int) -> int:
 
 def has_mps_shader_backend(device: Optional[torch.device | str] = None) -> bool:
     """Return True when runtime Metal compute shaders are available for ``device``."""
-    if _custom_kernels_disabled():
+    if _custom_kernels_disabled() or _MPS_SHADER_FAILED:
         return False
     if device is not None:
         dev_type = device.type if isinstance(device, torch.device) else str(device).split(":")[0]
@@ -131,11 +149,30 @@ def has_gpu_kernel_backend(device: Optional[torch.device | str] = None) -> bool:
 
 
 def _get_msl_lib(name: str, source: str):
-    lib = _MSL_LIBRARY_CACHE.get(name)
-    if lib is not None:
-        return lib
-    lib = torch.mps.compile_shader(source)
-    _MSL_LIBRARY_CACHE[name] = lib
+    """Compile (once) and return a Metal shader library, or ``None`` (disabling MPS shaders) on error."""
+    global _MPS_SHADER_FAILED, _MPS_SHADER_WARNED
+    if _custom_kernels_disabled() or _MPS_SHADER_FAILED:
+        return None
+    with _CACHE_LOCK:
+        lib = _MSL_LIBRARY_CACHE.get(name)
+        if lib is not None:
+            return lib
+    try:
+        lib = torch.mps.compile_shader(source)
+    except Exception as exc:  # noqa: BLE001 -- any Metal compiler/driver failure falls back to ATen
+        with _CACHE_LOCK:
+            _MPS_SHADER_FAILED = True
+            if not _MPS_SHADER_WARNED:
+                _MPS_SHADER_WARNED = True
+                _logger.warning(
+                    "syntx: Metal shader compilation failed for %s (%s); "
+                    "falling back seamlessly to PyTorch ATen operators.",
+                    name,
+                    exc,
+                )
+        return None
+    with _CACHE_LOCK:
+        _MSL_LIBRARY_CACHE[name] = lib
     return lib
 
 
@@ -155,24 +192,31 @@ def _get_cuda_kernel(
         else 0
     )
     cache_key = (key if dev_idx == 0 else f"{key}:{dev_idx}", kernel_name)
-    fn = _CUDA_KERNEL_CACHE.get(cache_key)
-    if fn is not None:
-        return fn
+    with _CACHE_LOCK:
+        fn = _CUDA_KERNEL_CACHE.get(cache_key)
+        if fn is not None:
+            return fn
     try:
-        fn = torch.cuda._compile_kernel(cuda_src, kernel_name)
-        _CUDA_KERNEL_CACHE[cache_key] = fn
-        return fn
-    except Exception as exc:
-        _CUDA_NVRTC_FAILED = True
-        if not _CUDA_NVRTC_WARNED:
-            _CUDA_NVRTC_WARNED = True
-            _logger.warning(
-                "syntx: CUDA NVRTC runtime compilation failed for %s (%s); "
-                "falling back seamlessly to PyTorch ATen operators.",
-                kernel_name,
-                exc,
-            )
+        if isinstance(device, torch.device) and device.type == "cuda" and torch.cuda.is_available():
+            with torch.cuda.device(dev_idx):
+                fn = torch.cuda._compile_kernel(cuda_src, kernel_name)
+        else:
+            fn = torch.cuda._compile_kernel(cuda_src, kernel_name)
+    except Exception as exc:  # noqa: BLE001 -- any NVRTC/driver failure falls back to ATen
+        with _CACHE_LOCK:
+            _CUDA_NVRTC_FAILED = True
+            if not _CUDA_NVRTC_WARNED:
+                _CUDA_NVRTC_WARNED = True
+                _logger.warning(
+                    "syntx: CUDA NVRTC runtime compilation failed for %s (%s); "
+                    "falling back seamlessly to PyTorch ATen operators.",
+                    kernel_name,
+                    exc,
+                )
         return None
+    with _CACHE_LOCK:
+        _CUDA_KERNEL_CACHE[cache_key] = fn
+    return fn
 
 
 # ==============================================================================
@@ -662,15 +706,17 @@ def fused_jacobian_det_3d(
     u_c = u_zyx_comps if u_zyx_comps.is_contiguous() else u_zyx_comps.contiguous()
     dev = u_c.device
     if d_rev_inv is None:
-        d_mat = torch.eye(3, device=dev, dtype=torch.float32).contiguous()
+        d_mat = _cached_eye3(dev)
     else:
         d_mat = d_rev_inv.to(device=dev, dtype=torch.float32).reshape(3, 3).contiguous()
 
     if use_mps:
+        lib = _get_msl_lib("jacobian_3d", _MSL_JACOBIAN_3D)
+        if lib is None:
+            return None
         dims_t = _cached_int4(dev, nx, ny, nz, b)
         steps_t = _cached_float4(dev, float(steps_zyx[0]), float(steps_zyx[1]), float(steps_zyx[2]), 0.0)
         out = torch.empty((b, nz, ny, nx), device=dev, dtype=torch.float32)
-        lib = _get_msl_lib("jacobian_3d", _MSL_JACOBIAN_3D)
         lib.physical_jac_det_3d(u_c, out, dims_t, steps_t, d_mat, threads=(nx, ny, nz * b))
         return out
 
@@ -735,11 +781,13 @@ def fused_dual_fd_jacobian_min_3d(
     inc4 = 1 if include_4th else 0
 
     if use_mps:
+        lib = _get_msl_lib("jacobian_3d", _MSL_JACOBIAN_3D)
+        if lib is None:
+            return None
         dims_t = _cached_int4(dev, nx, ny, nz, b)
         flags_t = _cached_int4(dev, inc4, 0, 0, 0)
         steps_s = _cached_float4(dev, float(steps_zyx[0]), float(steps_zyx[1]), float(steps_zyx[2]), float(s_d))
         out = torch.empty((b, nz, ny, nx), device=dev, dtype=torch.float32)
-        lib = _get_msl_lib("jacobian_3d", _MSL_JACOBIAN_3D)
         lib.dual_fd_jac_min_3d(u_c, out, dims_t, steps_s, d_mat, flags_t, threads=(nx, ny, nz * b))
         return out
 
@@ -1683,9 +1731,11 @@ def fused_vec3_affine_3d(
     )
 
     if use_mps:
+        lib = _get_msl_lib("lncc_3d", _MSL_LNCC_3D)
+        if lib is None:
+            return None
         out = torch.empty_like(x_c)
         dims_t = _cached_int4(dev, n_vox, b_sz, flags, 0)
-        lib = _get_msl_lib("lncc_3d", _MSL_LNCC_3D)
         lib.vec3_affine_3d(x_c, base_c, m_c, bias_c, out, dims_t, threads=(n_vox, b_sz, 1))
         return out
 
@@ -1723,19 +1773,20 @@ def fused_box_mean_3d(
         n_planes = n_bc * nz
         if n_bc < (1 << 20) and n_planes > 0 and nx > 0 and ny > 0:
             if has_mps_shader_backend(x.device):
-                x_c = x if x.is_contiguous() else x.contiguous()
-                dev = x_c.device
-                pad = window_size // 2
-                inc = 1 if count_include_pad else 0
-                p_xy = _cached_int4(dev, nx, ny, n_planes, pad | (inc << 8))
-                p_z = _cached_int4(dev, nx, ny, nz, pad | (inc << 8) | (n_bc << 9))
-                buf1 = torch.empty_like(x_c)
-                buf2 = torch.empty_like(x_c)
                 lib = _get_msl_lib("lncc_3d", _MSL_LNCC_3D)
-                lib.box_mean_x_3d(x_c, buf1, p_xy, threads=(nx, ny, n_planes))
-                lib.box_mean_y_3d(buf1, buf2, p_xy, threads=(nx, ny, n_planes))
-                lib.box_mean_z_3d(buf2, buf1, p_z, threads=(nx, ny, nz * n_bc))
-                return buf1
+                if lib is not None:
+                    x_c = x if x.is_contiguous() else x.contiguous()
+                    dev = x_c.device
+                    pad = window_size // 2
+                    inc = 1 if count_include_pad else 0
+                    p_xy = _cached_int4(dev, nx, ny, n_planes, pad | (inc << 8))
+                    p_z = _cached_int4(dev, nx, ny, nz, pad | (inc << 8) | (n_bc << 9))
+                    buf1 = torch.empty_like(x_c)
+                    buf2 = torch.empty_like(x_c)
+                    lib.box_mean_x_3d(x_c, buf1, p_xy, threads=(nx, ny, n_planes))
+                    lib.box_mean_y_3d(buf1, buf2, p_xy, threads=(nx, ny, n_planes))
+                    lib.box_mean_z_3d(buf2, buf1, p_z, threads=(nx, ny, nz * n_bc))
+                    return buf1
             elif has_cuda_nvrtc_backend(x.device):
                 dev = x.device
                 fn_x = _get_cuda_kernel("lncc_3d", _CUDA_LNCC_3D, "box_mean_x_3d", dev)
@@ -1817,17 +1868,18 @@ def fused_trilinear_warp_and_grad_3d(
         and b * noz * noy * nox > 0
     ):
         if has_mps_shader_backend(img.device):
-            img_c = img if img.is_contiguous() else img.contiguous()
-            grid_c = grid if grid.is_contiguous() else grid.contiguous()
-            dev = img_c.device
-            out_val = torch.empty((b, 1, noz, noy, nox), device=dev, dtype=torch.float32)
-            out_dgrid = torch.empty((b, noz, noy, nox, 3), device=dev, dtype=torch.float32)
-            dims_t = _cached_int4(dev, nox, noy, noz, b)
-            flags = (1 if padding_mode == "border" else 0) | ((1 if (b_img == 1 and b > 1) else 0) << 1)
-            cfg_t = _cached_int4(dev, nix, niy, niz, flags)
             lib = _get_msl_lib("lncc_3d", _MSL_LNCC_3D)
-            lib.trilinear_warp_and_grad_3d(img_c, grid_c, out_val, out_dgrid, dims_t, cfg_t, threads=(nox, noy, noz * b))
-            return out_val, out_dgrid
+            if lib is not None:
+                img_c = img if img.is_contiguous() else img.contiguous()
+                grid_c = grid if grid.is_contiguous() else grid.contiguous()
+                dev = img_c.device
+                out_val = torch.empty((b, 1, noz, noy, nox), device=dev, dtype=torch.float32)
+                out_dgrid = torch.empty((b, noz, noy, nox, 3), device=dev, dtype=torch.float32)
+                dims_t = _cached_int4(dev, nox, noy, noz, b)
+                flags = (1 if padding_mode == "border" else 0) | ((1 if (b_img == 1 and b > 1) else 0) << 1)
+                cfg_t = _cached_int4(dev, nix, niy, niz, flags)
+                lib.trilinear_warp_and_grad_3d(img_c, grid_c, out_val, out_dgrid, dims_t, cfg_t, threads=(nox, noy, noz * b))
+                return out_val, out_dgrid
         elif has_cuda_nvrtc_backend(img.device):
             dev = img.device
             fn = _get_cuda_kernel("lncc_3d", _CUDA_LNCC_3D, "trilinear_warp_and_grad_3d", dev)
@@ -1917,11 +1969,13 @@ def affine_trilinear_warp_and_grad_3d(
             | ((1 if (id_c.shape[0] == 1 and b_sz > 1) else 0) << 3)
         )
         if use_mps:
+            lib = _get_msl_lib("lncc_3d", _MSL_LNCC_3D)
+            if lib is None:
+                return None
             moved = torch.empty((b_sz, 1, noz, noy, nox), device=dev, dtype=torch.float32)
             d_moved_dwarp = torch.empty((b_sz, noz, noy, nox, 3), device=dev, dtype=torch.float32)
             dims_t = _cached_int4(dev, nox, noy, noz, b_sz)
             cfg_t = _cached_int4(dev, nix, niy, niz, flags)
-            lib = _get_msl_lib("lncc_3d", _MSL_LNCC_3D)
             lib.affine_trilinear_warp_and_grad_3d(
                 img_c, id_c, warp_c, m_b, t_b, moved, d_moved_dwarp, dims_t, cfg_t, threads=(nox, noy, noz * b_sz)
             )
@@ -2603,10 +2657,12 @@ def fused_genericlabel_8corner_3d(
     cidx_c = cidx_xyz if cidx_xyz.is_contiguous() else cidx_xyz.contiguous()
     dev = vol_c.device
     if use_mps:
+        lib = _get_msl_lib("genericlabel_3d", _MSL_GENERICLABEL_3D)
+        if lib is None:
+            return None
         out = torch.empty((n_pts,), device=dev, dtype=torch.float32)
         dims_t = _cached_int4(dev, nx, ny, nz, n_pts)
         cfg_t = _cached_float4(dev, float(defaultvalue), 0.0, 0.0, 0.0)
-        lib = _get_msl_lib("genericlabel_3d", _MSL_GENERICLABEL_3D)
         lib.genericlabel_8corner_3d(vol_c, cidx_c, out, dims_t, cfg_t, threads=(n_pts, 1, 1))
         return out
 
@@ -3544,7 +3600,12 @@ class RegisterParzenMattesMIFunction(torch.autograd.Function):
         )
 
         need_grad = bool(ctx.needs_input_grad[0])
-        use_mps = has_mps_shader_backend(dev) and 6 <= k_bins <= 64 and n_samp > 0 and m_sz > 0
+        msl_lib = (
+            _get_msl_lib("parzen_mi_3d", _MSL_PARZEN_MI_3D)
+            if (has_mps_shader_backend(dev) and 6 <= k_bins <= 64 and n_samp > 0 and m_sz > 0)
+            else None
+        )
+        use_mps = msl_lib is not None
         cuda_fn_hist = None
         cuda_fn_grad = None
         if not use_mps and has_cuda_nvrtc_backend(dev) and 6 <= k_bins <= 64 and n_samp > 0 and m_sz > 0:
@@ -3574,8 +3635,7 @@ class RegisterParzenMattesMIFunction(torch.autograd.Function):
             if use_mps:
                 dims_t = _cached_int4(dev, n_samp, m_sz, k_bins | (flags << 16), block_sz)
                 cfg_t = _cached_float4(dev, float(min_val), float(max_val), float(scale_bin), float(pad))
-                lib = _get_msl_lib("parzen_mi_3d", _MSL_PARZEN_MI_3D)
-                lib.parzen_joint_hist_det_blocks_3d(
+                msl_lib.parzen_joint_hist_det_blocks_3d(
                     mv, fi_i_c, fi_w_c, pw_gpu, joint_blocks, dims_t, cfg_t,
                     threads=(n_blocks * 64, m_sz, 1), group_size=(64, 1, 1),
                 )
@@ -3885,7 +3945,12 @@ def exact_mattes_mi_2sided_loss_and_grad_3d(
         scale_bin = (float(k_bins - 1) - 2.0 * pad) / 2.0
         dev = ix_sc.device
 
-        use_mps_2 = has_mps_shader_backend(dev) and 6 <= k_bins <= 64 and n_samp > 0 and b_sz > 0
+        msl_lib_2 = (
+            _get_msl_lib("parzen_mi_3d", _MSL_PARZEN_MI_3D)
+            if (has_mps_shader_backend(dev) and 6 <= k_bins <= 64 and n_samp > 0 and b_sz > 0)
+            else None
+        )
+        use_mps_2 = msl_lib_2 is not None
         cuda_h2 = None
         cuda_g2 = None
         if not use_mps_2 and has_cuda_nvrtc_backend(dev) and 6 <= k_bins <= 64 and n_samp > 0 and b_sz > 0:
@@ -3904,7 +3969,7 @@ def exact_mattes_mi_2sided_loss_and_grad_3d(
             if use_mps_2:
                 dims_t = _cached_int4(dev, n_samp, b_sz, packed_kf, block_sz)
                 cfg_t = _cached_float4(dev, -1.0, 1.0, float(scale_bin), pad)
-                lib = _get_msl_lib("parzen_mi_3d", _MSL_PARZEN_MI_3D)
+                lib = msl_lib_2
                 lib.parzen_joint_hist_2sided_det_blocks_3d(
                     ix_sc, jx_sc, m_flat, joint_blocks, dims_t, cfg_t,
                     threads=(n_blocks * 64, b_sz, 1), group_size=(64, 1, 1),
@@ -4539,13 +4604,18 @@ def fused_anderson_step_m5(
     fn_gram = None
     fn_solve = None
     fn_lin = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("anderson_3d", _MSL_ANDERSON_3D)
+        if lib is None:
+            return None
     if use_cuda:
         fn_gram = _get_cuda_kernel("anderson_3d", _CUDA_ANDERSON_3D, "anderson_gram_blocks_m5", dev)
         if fn_gram is not None:
             fn_lin = _get_cuda_kernel("anderson_3d", _CUDA_ANDERSON_3D, "anderson_lincomb_m5", dev)
         if solve_spd_fn is None and fn_lin is not None:
             fn_solve = _get_cuda_kernel("anderson_3d", _CUDA_ANDERSON_3D, "anderson_reduce_and_solve_m5", dev)
-        if fn_gram is None or fn_lin is None:
+        if fn_gram is None or fn_lin is None or (solve_spd_fn is None and fn_solve is None):
             return None
 
     rn = r_newest if r_newest.is_contiguous() else r_newest.contiguous()
@@ -4561,7 +4631,6 @@ def fused_anderson_step_m5(
     out_blocks = torch.empty((b_sz, n_blocks, 20), device=dev, dtype=torch.float32)
     if use_mps:
         dims_g = _cached_int4(dev, n_elem, b_sz, n_cols, block_sz)
-        lib = _get_msl_lib("anderson_3d", _MSL_ANDERSON_3D)
         lib.anderson_gram_blocks_m5(
             rn, rs[0], rs[1], rs[2], rs[3], rs[4], out_blocks, dims_g,
             threads=(n_blocks * 256, b_sz, 1), group_size=(256, 1, 1),
@@ -4889,14 +4958,18 @@ def fused_separable_gaussian_3d(
     *,
     channels_last: bool = True,
     mode: str = "replicate",
+    out: Optional[torch.Tensor] = None,
+    scratch: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
     """Zero-transpose, zero-``F.pad`` separable 1-D discrete Gaussian filter for 3-D ``float32``
     tensors on Apple MPS (MSL) and NVIDIA CUDA (NVRTC).
 
     Supports both ``channels_last=True`` ``(B, Z, Y, X, C)`` and ``channels_last=False``
-    ``(B, C, Z, Y, X)`` layouts natively without ``movedim`` or ``permute``, and both
-    ``mode='replicate'`` (exact ``clamp(idx + k, 0, N - 1)``) and ``mode='constant'`` / ``'zeros'``.
-    Returns ``None`` when autograd is active or custom GPU kernels are unavailable.
+    ``(B, C, Z, Y, X)`` layouts natively without ``movedim`` or ``permute``, both
+    ``mode='replicate'`` (exact ``clamp(idx + k, 0, N - 1)``) and ``mode='constant'`` / ``'zeros'``,
+    and optional zero-allocation ``out`` / ``scratch`` ping-pong buffer reuse with safe aliasing
+    guards for odd pass counts. Returns ``None`` when autograd is active or custom GPU kernels are
+    unavailable.
     """
     if (
         grid_cl.ndim != 5
@@ -4920,6 +4993,9 @@ def fused_separable_gaussian_3d(
         nc = 1
 
     if nb == 0 or nz == 0 or ny == 0 or nx == 0 or nc == 0:
+        if out is not None:
+            out.copy_(grid_cl)
+            return out
         return grid_cl if grid_cl.is_contiguous() else grid_cl.contiguous()
 
     dev = grid_cl.device
@@ -4934,6 +5010,9 @@ def fused_separable_gaussian_3d(
         active_passes.append((ax_idx, k1d.to(device=dev, dtype=torch.float32).contiguous(), klen))
 
     if not active_passes:
+        if out is not None:
+            out.copy_(grid_cl)
+            return out
         return grid_cl if grid_cl.is_contiguous() else grid_cl.contiguous()
 
     cuda_fns: dict[int, object] = {}
@@ -4945,22 +5024,56 @@ def fused_separable_gaussian_3d(
                 return None
             cuda_fns[ax_idx] = fn
 
+    lib_msl = _get_msl_lib("sep_gauss_3d", _MSL_SEP_GAUSS_3D) if use_mps else None
+    if use_mps and lib_msl is None:
+        return None
+
     src_c = grid_cl if grid_cl.is_contiguous() else grid_cl.contiguous()
     nxc = nx * nc
     n_planes = nb * nz
     pad_zero = 1 if mode in ("constant", "zeros") else 0
 
-    buf1 = torch.empty_like(src_c)
-    buf2 = torch.empty_like(src_c) if len(active_passes) >= 2 else None
-    lib_msl = _get_msl_lib("sep_gauss_3d", _MSL_SEP_GAUSS_3D) if use_mps else None
+    n_passes = len(active_passes)
+    dst_final = (
+        out
+        if (
+            out is not None
+            and out.is_contiguous()
+            and out.shape == src_c.shape
+            and out.device == dev
+            and out.dtype == torch.float32
+        )
+        else torch.empty_like(src_c)
+    )
+    if n_passes >= 2:
+        tmp = (
+            scratch
+            if (
+                scratch is not None
+                and scratch.is_contiguous()
+                and scratch.shape == src_c.shape
+                and scratch.device == dev
+                and scratch.dtype == torch.float32
+                and scratch.data_ptr() != dst_final.data_ptr()
+                and scratch.data_ptr() != src_c.data_ptr()
+            )
+            else torch.empty_like(src_c)
+        )
+    else:
+        tmp = dst_final
+
+    # Odd pass count writes pass 0 directly to dst_final; avoid read/write aliasing.
+    if (n_passes % 2 == 1) and src_c.data_ptr() == dst_final.data_ptr():
+        src_c = src_c.clone()
 
     gx = _ceil_div(nxc, 32)
     gy = min(_ceil_div(ny, 8), 65535)
     gz = min(n_planes, 65535)
 
     cur_in = src_c
-    cur_out = buf1
     for step_idx, (ax_idx, w_t, klen) in enumerate(active_passes):
+        remaining = n_passes - 1 - step_idx
+        cur_out = dst_final if (remaining % 2 == 0) else tmp
         if use_mps:
             if ax_idx == 0:
                 dims_t = _cached_int4(dev, nxc, ny, nz, nb)
@@ -4994,15 +5107,12 @@ def fused_separable_gaussian_3d(
                     block=(32, 8, 1),
                     args=[cur_in, cur_out, w_t, int(nxc), int(ny), int(n_planes), int(nx), int(nc), int(klen), int(pad_zero)],
                 )
-        if step_idx + 1 < len(active_passes):
-            cur_in = cur_out
-            cur_out = buf2 if cur_in is buf1 else buf1
+        cur_in = cur_out
 
-    if cur_out is buf1 and buf2 is not None:
-        del buf2
-    elif buf2 is not None and cur_out is buf2:
-        del buf1
-    return cur_out
+    if out is not None and out.data_ptr() != dst_final.data_ptr():
+        out.copy_(dst_final)
+        return out
+    return dst_final
 
 
 # ==============================================================================
@@ -5631,6 +5741,11 @@ def fused_inverse_residual_3d(
     dev = w_disp.device
     fn_res = None
     fn_red = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("inverse_3d", _MSL_INVERSE_3D)
+        if lib is None:
+            return None
     if use_cuda:
         fn_res = _get_cuda_kernel("inverse_3d", _CUDA_INVERSE_3D, "inv_residual_blocks_3d", dev)
         if fn_res is not None:
@@ -5652,7 +5767,7 @@ def fused_inverse_residual_3d(
         bn_c = bn_v if (bn_v.device == dev and bn_v.dtype == torch.float32 and bn_v.is_contiguous()) else bn_v.to(device=dev, dtype=torch.float32).contiguous()
     else:
         z3 = _cached_zero_vec3(dev)
-        m_c = torch.eye(3, device=dev, dtype=torch.float32)
+        m_c = _cached_eye3(dev)
         bn_c = z3
 
     if write_err:
@@ -5678,7 +5793,6 @@ def fused_inverse_residual_3d(
         dims_r = _cached_int4(dev, nx, ny, nz, b_sz)
         cfg_r = _cached_int4(dev, block_sz, flags, 0, 0)
         dims_s = _cached_int4(dev, n_blocks, b_sz, n_vox, 0)
-        lib = _get_msl_lib("inverse_3d", _MSL_INVERSE_3D)
         lib.inv_residual_blocks_3d(
             w_c, v_c, xb_c, m_c, bn_c, sc_c, err_out, sn_out, out_blocks, dims_r, cfg_r,
             threads=(n_blocks * 256, b_sz, 1), group_size=(256, 1, 1),
@@ -5735,6 +5849,11 @@ def fused_inverse_fp_step_3d(
     b_sz, nz, ny, nx, _ = v_curr.shape
     dev = v_curr.device
     fn_fp = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("inverse_3d", _MSL_INVERSE_3D)
+        if lib is None:
+            return None
     if use_cuda:
         fn_fp = _get_cuda_kernel("inverse_3d", _CUDA_INVERSE_3D, "inv_fp_step_and_diff_3d", dev)
         if fn_fp is None:
@@ -5753,7 +5872,6 @@ def fused_inverse_fp_step_3d(
         cfg_t = _cached_float4(
             dev, float(epsilon), float(relaxation), 1.0 if stationary_boundary else 0.0, 1.0 if write_diff else 0.0
         )
-        lib = _get_msl_lib("inverse_3d", _MSL_INVERSE_3D)
         lib.inv_fp_step_and_diff_3d(
             v_c, e_c, sn_c, st_c, g_buf, r_buf, dims_t, cfg_t, threads=(nx, ny, nz * b_sz)
         )
@@ -5956,9 +6074,10 @@ def _get_spectral_1d_vecs(
     dev: torch.device,
 ) -> Tuple[torch.Tensor, ...]:
     key = (spatial_shape, spacing_zyx, str(dev))
-    cached = _SPECTRAL_1D_CACHE.get(key)
-    if cached is not None:
-        return cached
+    with _CACHE_LOCK:
+        cached = _SPECTRAL_1D_CACHE.get(key)
+        if cached is not None:
+            return cached
     nz, ny, nx = spatial_shape
     sz, sy, sx = spacing_zyx
     kz_t = (torch.fft.fftfreq(nz, d=max(sz, 1e-6), device=dev, dtype=torch.float32) * (2.0 * math.pi)).contiguous()
@@ -5974,9 +6093,10 @@ def _get_spectral_1d_vecs(
     if nx % 2 == 0:
         kx_d[-1] = 0.0
     vecs = (kz_t.square().contiguous(), ky_t.square().contiguous(), kx_t.square().contiguous(), kz_d, ky_d, kx_d)
-    if len(_SPECTRAL_1D_CACHE) >= 64:
-        _SPECTRAL_1D_CACHE.pop(next(iter(_SPECTRAL_1D_CACHE)))
-    _SPECTRAL_1D_CACHE[key] = vecs
+    with _CACHE_LOCK:
+        if len(_SPECTRAL_1D_CACHE) >= 64:
+            _SPECTRAL_1D_CACHE.pop(next(iter(_SPECTRAL_1D_CACHE)))
+        _SPECTRAL_1D_CACHE[key] = vecs
     return vecs
 
 
@@ -6014,6 +6134,11 @@ def fused_spectral_helmholtz_inplace_3d(
         return False
 
     fn_cu = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("spectral_3d", _MSL_SPECTRAL_3D)
+        if lib is None:
+            return False
     if use_cuda:
         fn_cu = _get_cuda_kernel("spectral_3d", _CUDA_SPECTRAL_3D, "spectral_helmholtz_inplace_3d", dev)
         if fn_cu is None:
@@ -6027,7 +6152,6 @@ def fused_spectral_helmholtz_inplace_3d(
     if use_mps:
         dims_t = _cached_int4(dev, nx_r, ny, nz, packed_bm)
         cfg_t = _cached_float4(dev, float(p0), float(p1), float(p2), float(p3))
-        lib = _get_msl_lib("spectral_3d", _MSL_SPECTRAL_3D)
         lib.spectral_helmholtz_inplace_3d(
             m_real, kz_tsq, ky_tsq, kx_tsq, kz_d, ky_d, kx_d, dims_t, cfg_t, threads=(nx_r, ny, nz * b_sz)
         )
@@ -7412,6 +7536,11 @@ def fused_deterministic_scatter_add_f32(
         return True
 
     fn_m = fn_a = fn_f = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("ddiffeo_3d", _MSL_DDIFFEO_3D)
+        if lib is None:
+            return False
     if use_cuda:
         fn_m = _get_cuda_kernel("ddiffeo_3d", _CUDA_DDIFFEO_3D, "q64_scatter_max_abs_f32", dev)
         fn_a = _get_cuda_kernel("ddiffeo_3d", _CUDA_DDIFFEO_3D, "q64_scatter_accum_f32", dev) if fn_m is not None else None
@@ -7426,7 +7555,6 @@ def fused_deterministic_scatter_add_f32(
     lo_hi = torch.zeros((n_scalars * 2,), device=dev, dtype=torch.int32)
 
     if use_mps:
-        lib = _get_msl_lib("ddiffeo_3d", _MSL_DDIFFEO_3D)
         dims_s = _cached_int4(dev, n_items, k_rows, c_dim, 0)
         dims_f = _cached_int4(dev, n_scalars, 1 if add_into_dst else 0, 0, 0)
         n_grp = _ceil_div(n_items, 256) * 256
@@ -7440,6 +7568,37 @@ def fused_deterministic_scatter_add_f32(
         fn_a(grid=(gx_i, 1, 1), block=(256, 1, 1), args=[src_c, idx_i32, max_bits, lo_hi, n_items, k_rows, c_dim])
         fn_f(grid=(gx_s, 1, 1), block=(256, 1, 1), args=[lo_hi, max_bits, dst_2d, n_scalars, 1 if add_into_dst else 0])
     return True
+
+
+_DD_CUDA_KERNEL_SPECS = (
+    ("ddiffeo_3d", "_CUDA_DDIFFEO_3D", "dd_sparse_row_fwd_3d"),
+    ("ddiffeo_3d", "_CUDA_DDIFFEO_3D", "dd_sparse_row_bwd_q64_3d"),
+    ("ddiffeo_3d", "_CUDA_DDIFFEO_3D", "dd_chord_mov_fwd_3d"),
+    ("ddiffeo_3d", "_CUDA_DDIFFEO_3D", "dd_chord_mov_bwd_q64_3d"),
+    ("ddiffeo_3d", "_CUDA_DDIFFEO_3D", "q64_finalize_f32"),
+    ("r2_3d", "_CUDA_R2_3D", "dd_chord_sa_fwd_3d"),
+    ("r2_3d", "_CUDA_R2_3D", "dd_chord_sa_bwd_q64_3d"),
+    ("r2_3d", "_CUDA_R2_3D", "dd_hinge_stats_2d"),
+    ("r2_3d", "_CUDA_R2_3D", "dd_hinge_exp_2d"),
+    ("r2_3d", "_CUDA_R2_3D", "dd_hinge_bwd_2d"),
+)
+
+
+def dd_fused_kernels_ready(device: Optional[torch.device | str] = None) -> bool:
+    """Compile-verify (cached) that every DD fused GPU kernel is callable on ``device``."""
+    if has_mps_shader_backend(device):
+        return (
+            _get_msl_lib("ddiffeo_3d", _MSL_DDIFFEO_3D) is not None
+            and _get_msl_lib("r2_3d", _MSL_R2_3D) is not None
+        )
+    if has_cuda_nvrtc_backend(device):
+        dev_obj = device if isinstance(device, torch.device) else (torch.device(device) if device is not None else None)
+        src_map = {"_CUDA_DDIFFEO_3D": _CUDA_DDIFFEO_3D, "_CUDA_R2_3D": _CUDA_R2_3D}
+        for key, src_name, kname in _DD_CUDA_KERNEL_SPECS:
+            if _get_cuda_kernel(key, src_map[src_name], kname, dev_obj) is None:
+                return False
+        return True
+    return False
 
 
 class FusedDDSparseRowStep3D(torch.autograd.Function):
@@ -8068,6 +8227,11 @@ def fused_jlf_wang_weights_tri(
         return torch.empty((k_atlases, 0), device=dev, dtype=torch.float32), 0, None
 
     fn_cu = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("jlf_3d", _MSL_JLF_3D)
+        if lib is None:
+            return None
     if use_cuda:
         fn_cu = _get_cuda_kernel("jlf_3d", _CUDA_JLF_3D, "jlf_wang_cholesky_tri_k32", dev)
         if fn_cu is None:
@@ -8099,7 +8263,6 @@ def fused_jlf_wang_weights_tri(
     if use_mps:
         dims_t = _cached_int4(dev, mx, k_atlases, flags, 0)
         cfg_t = _cached_float4(dev, float(beta), float(rho), float(shrink_c), 0.0)
-        lib = _get_msl_lib("jlf_3d", _MSL_JLF_3D)
         lib.jlf_wang_cholesky_tri_k32(g_c, pe_t, w_km, bad_cnt, bad_flags, dims_t, cfg_t, threads=(mx, 1, 1))
     else:
         gx = min(_ceil_div(mx, 256), 1_048_576)
@@ -10786,6 +10949,11 @@ def fused_in_bounds_pair_3d(c_norm: torch.Tensor, y_norm: torch.Tensor) -> Optio
         return torch.empty((b_sz, 1, nz, ny, nx), device=dev, dtype=torch.float32)
 
     fn_cu = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
+        if lib is None:
+            return None
     if use_cuda:
         fn_cu = _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "in_bounds_pair_3d", dev)
         if fn_cu is None:
@@ -10797,7 +10965,6 @@ def fused_in_bounds_pair_3d(c_norm: torch.Tensor, y_norm: torch.Tensor) -> Optio
 
     if use_mps:
         dims_t = _cached_int4(dev, n_tot, 0, 0, 0)
-        lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
         lib.in_bounds_pair_3d(c_c, y_c, out, dims_t, threads=(n_tot, 1, 1))
     else:
         gx = min(_ceil_div(n_tot, 256), 1_048_576)
@@ -10853,6 +11020,11 @@ def fused_syn_cfl_prepare_3d(
 
     fn_n = None
     fn_d = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
+        if lib is None:
+            return None
     if use_cuda:
         fn_n = _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "syn_cfl_norm_blocks_3d", dev)
         fn_d = _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "syn_cfl_delta_coords_3d", dev)
@@ -10881,7 +11053,6 @@ def fused_syn_cfl_prepare_3d(
     norm_blk = torch.empty((n_blocks, 2), device=dev, dtype=torch.float32)
 
     if use_mps:
-        lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
         dims_n = _cached_int4(dev, n_vox, 0, 0, 0)
         isp_t = _cached_float4(dev, inv_sz2, inv_sy2, inv_sx2, 0.0)
         lib.syn_cfl_norm_blocks_3d(
@@ -10969,6 +11140,11 @@ def fused_bspline_sample_cidx_3d(
         return torch.empty((b_sz, n_ch, n_pts), device=dev, dtype=torch.float32)
 
     fn_cu = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
+        if lib is None:
+            return None
     if use_cuda:
         fn_cu = _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "bspline_sample_cidx_3d", dev)
         if fn_cu is None:
@@ -10997,7 +11173,6 @@ def fused_bspline_sample_cidx_3d(
         dims0 = _cached_int4(dev, n_pts, b_sz, n_ch, flags)
         dims1 = _cached_int4(dev, nx, ny, nz, 0)
         cfg = _cached_float4(dev, float(defaultvalue), 0.0, 0.0, 0.0)
-        lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
         lib.bspline_sample_cidx_3d(cp_c, ci_c, sc_c, out, dims0, dims1, cfg, threads=(n_pts, n_rows, 1))
     else:
         gx = min(_ceil_div(n_pts, 256), 1_048_576)
@@ -11052,6 +11227,11 @@ def fused_bspline_sample_affine_3d(
         return torch.empty((b_sz, rz, ry, rx), device=dev, dtype=torch.float32)
 
     fn_cu = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
+        if lib is None:
+            return None
     if use_cuda:
         fn_cu = _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "bspline_sample_affine_3d", dev)
         if fn_cu is None:
@@ -11073,7 +11253,6 @@ def fused_bspline_sample_affine_3d(
         dims0 = _cached_int4(dev, rx, ry, rz, b_sz)
         dims1 = _cached_int4(dev, nx, ny, nz, flags)
         cfg = _cached_float4(dev, float(defaultvalue), 0.0, 0.0, 0.0)
-        lib = _get_msl_lib("r2_3d", _MSL_R2_3D)
         lib.bspline_sample_affine_3d(cp_c, mi_c, sc_c, out, dims0, dims1, cfg, threads=(n_vox, b_sz, 1))
     else:
         gx = min(_ceil_div(n_vox, 256), 1_048_576)
@@ -11274,6 +11453,9 @@ def rigid_trilinear_sample_points_3d(
     use_cuda = (not use_mps) and has_cuda_nvrtc_backend(dev)
     if not (use_mps or use_cuda):
         return None
+    if use_mps:
+        if _get_msl_lib("r2_3d", _MSL_R2_3D) is None:
+            return None
     if use_cuda:
         if (
             _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "rigid_sample_pts_fwd_3d", dev) is None
@@ -11623,6 +11805,9 @@ def rigid_sample_mattes_mi_3d(
         return None
 
     cuda_fn = None
+    if use_mps:
+        if _get_msl_lib("r2_3d", _MSL_R2_3D) is None:
+            return None
     if use_cuda:
         cuda_fn = _get_cuda_kernel("r2_3d", _CUDA_R2_3D, "rigid_sample_parzen_joint_hist_3d", dev)
         if cuda_fn is None:
@@ -11894,6 +12079,11 @@ def fused_dilate_mask_l1_3d(mask_4d: torch.Tensor, radius: int) -> Optional[torc
         return None
 
     cuda_fn = None
+    lib = None
+    if use_mps:
+        lib = _get_msl_lib("dilate_mask_3d", _MSL_DILATE_MASK_3D)
+        if lib is None:
+            return None
     if use_cuda:
         cuda_fn = _get_cuda_kernel("dilate_mask_3d", _CUDA_DILATE_MASK_3D, "dilate_mask_l1_3d", dev)
         if cuda_fn is None:
@@ -11906,7 +12096,6 @@ def fused_dilate_mask_l1_3d(mask_4d: torch.Tensor, radius: int) -> Optional[torc
     nxt = torch.empty_like(cur)
 
     if use_mps:
-        lib = _get_msl_lib("dilate_mask_3d", _MSL_DILATE_MASK_3D)
         dims_t = _cached_int4(dev, nx, ny, nz, b_sz)
         while r_rem > 0:
             r_step = 2 if r_rem >= 2 else 1

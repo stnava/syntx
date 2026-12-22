@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 import numpy as np
 
+_GAUSS_CACHE_LOCK = threading.Lock()
 _gaussian_kernel_cache = {}
 _tensor_kernel_cache = {}
 
@@ -37,11 +38,15 @@ def get_cached_gaussian_kernel_1d(sig: float, device, dtype):
     """
     sig_key = round(float(sig), 5)
     cache_key = (sig_key, str(device), str(dtype))
-    if len(_tensor_kernel_cache) > 512:          # bounded: many distinct sigmas / devices
-        _tensor_kernel_cache.clear()
-        _gaussian_kernel_cache.clear()
-    if cache_key not in _tensor_kernel_cache:
-        if sig_key not in _gaussian_kernel_cache:
+    with _GAUSS_CACHE_LOCK:
+        cached = _tensor_kernel_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        if len(_tensor_kernel_cache) > 512:          # bounded: many distinct sigmas / devices
+            _tensor_kernel_cache.clear()
+            _gaussian_kernel_cache.clear()
+        k_np = _gaussian_kernel_cache.get(sig_key)
+        if k_np is None:
             from scipy.special import ive
             variance = float(sig_key)**2
             radius = 0
@@ -51,9 +56,9 @@ def get_cached_gaussian_kernel_1d(sig: float, device, dtype):
             k_np = np.array([ive(abs(k), variance) for k in offsets], dtype=np.float32)
             k_np /= k_np.sum()
             _gaussian_kernel_cache[sig_key] = k_np
-        k_np = _gaussian_kernel_cache[sig_key]
-        _tensor_kernel_cache[cache_key] = torch.from_numpy(k_np).to(device=device, dtype=dtype).view(1, 1, -1)
-    return _tensor_kernel_cache[cache_key]
+        t = torch.from_numpy(k_np).to(device=device, dtype=dtype).view(1, 1, -1)
+        _tensor_kernel_cache[cache_key] = t
+        return t
 
 
 def gaussian_1d_compact(
@@ -90,6 +95,43 @@ def separable_1d_filter(x: torch.Tensor, kernels: Sequence[Optional[torch.Tensor
     if spatial_dims not in (2, 3) or x.dim() != spatial_dims + 2:
         raise ValueError(f"separable_1d_filter: need one kernel per spatial axis of a 4-D / 5-D "
                          f"tensor; got {spatial_dims} kernels for shape {tuple(x.shape)}")
+    need_grad = bool(torch.is_grad_enabled() and x.requires_grad)
+    if spatial_dims == 3 and not need_grad:
+        norm_kernels: list[Optional[torch.Tensor]] = []
+        valid_odd = True
+        for k in kernels:
+            if k is None:
+                norm_kernels.append(None)
+                continue
+            k1d = k.reshape(-1)
+            klen = int(k1d.numel())
+            if klen == 0 or (klen % 2 == 0):
+                valid_odd = False
+                break
+            if klen == 1 and float(k1d.item()) == 1.0:
+                norm_kernels.append(None)
+            else:
+                norm_kernels.append(k1d)
+        if valid_odd:
+            if all(k is None for k in norm_kernels):
+                return x
+            if x.dtype == torch.float32:
+                from .kernels import fused_separable_gaussian_3d, has_gpu_kernel_backend
+
+                if has_gpu_kernel_backend(x.device):
+                    fast_gpu = fused_separable_gaussian_3d(
+                        x, norm_kernels, channels_last=False, mode="zeros"
+                    )
+                    if fast_gpu is not None:
+                        return fast_gpu
+            if x.device.type == "cpu" and x.dtype in (torch.float32, torch.float64):
+                from .._aot import get_aot_ext
+
+                _c = get_aot_ext()
+                if _c is not None:
+                    return _c.separable_gaussian_3d_fwd(
+                        x, norm_kernels[0], norm_kernels[1], norm_kernels[2], False, 1
+                    )
     for d in range(spatial_dims):
         k = kernels[d]
         if k is None:
@@ -207,6 +249,19 @@ def fast_separable_gaussian_filter(
             )
             if fast_gpu is not None:
                 return fast_gpu
+
+    if num_spatial == 3 and device.type == "cpu" and dtype in (torch.float32, torch.float64) and not need_grad:
+        from .._aot import get_aot_ext
+
+        _c = get_aot_ext()
+        if _c is not None:
+            kernels_zyx = [
+                gaussian_1d_compact(s, truncated=truncated, device=device, dtype=dtype)
+                for s in sigma_list
+            ]
+            return _c.separable_gaussian_3d_fwd(
+                grid, kernels_zyx[0], kernels_zyx[1], kernels_zyx[2], True, 1
+            )
 
     v = torch.movedim(grid, -1, 1)
     kernels = [gaussian_1d_compact(s, truncated=truncated, device=device, dtype=dtype) for s in sigma_list]
@@ -359,12 +414,17 @@ def separable_gaussian_filter(
 
     w_dtype = torch.float64 if dtype == torch.float64 else torch.float32
 
-    # AOT pre-compiled triple-backend (CPU SIMD + Metal MPSStream + CUDA) 3-D forward & autograd path:
+    # AOT pre-compiled native path (CPU SIMD + Metal MPSStream) for 3-D forward & autograd.
+    # On NVIDIA CUDA, ``csrc/cuda/ops_3d.cu::separable_gaussian_3d_fwd_cuda`` currently falls back
+    # through CPU, so skip AOT on non-grad float32 CUDA tensors and let the native CUDA NVRTC
+    # kernel ``fused_separable_gaussian_3d`` below run 100% on GPU.
+    _is_cuda = hasattr(device, 'type') and device.type == 'cuda'
     if (
         num_spatial == 3
         and eff_mode in ('replicate', 'constant')
         and dtype in (torch.float32, torch.float64)
         and (not _is_mps or dtype == torch.float32)
+        and (not _is_cuda or need_grad or dtype != torch.float32)
     ):
         from .._aot import get_aot_ext
 
