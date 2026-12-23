@@ -3665,7 +3665,7 @@ def poisson_thickness_3d(
     """
     import warnings
     from scipy.sparse import coo_matrix
-    from scipy.sparse.linalg import spsolve
+    from scipy.sparse.linalg import cg, spsolve
 
     is_ants, fg, sp = _extract_mask_and_spacing_3d(mask, spacing, "poisson_thickness_3d")
     out_arr = np.zeros(fg.shape, dtype=np.float32)
@@ -3730,8 +3730,17 @@ def poisson_thickness_3d(
     A = coo_matrix(
         (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
         shape=(n_fg, n_fg),
-    ).tocsc()
-    u = np.maximum(np.asarray(spsolve(A, np.ones(n_fg, dtype=np.float64)), dtype=np.float64), 0.0)
+    )
+    rhs = np.ones(n_fg, dtype=np.float64)
+    if n_fg <= 2000:
+        u_raw = np.asarray(spsolve(A.tocsc(), rhs), dtype=np.float64)
+    else:
+        u_cg, info = cg(A.tocsr(), rhs, rtol=1e-6, maxiter=2000)
+        if info == 0 and np.all(np.isfinite(u_cg)):
+            u_raw = np.asarray(u_cg, dtype=np.float64)
+        else:
+            u_raw = np.asarray(spsolve(A.tocsc(), rhs), dtype=np.float64)
+    u = np.maximum(u_raw, 0.0)
 
     t_crop = np.zeros(fg_c.shape, dtype=np.float32)
     t_crop[fg_c] = np.sqrt(8.0 * u).astype(np.float32)
@@ -3797,7 +3806,7 @@ def lindeberg_thickness_3d(
         ``thickness_over_vol_cbrt``, ``sigma_min_mm``, ``gamma``.
     """
     import warnings
-    from scipy.ndimage import gaussian_filter
+    from scipy.ndimage import gaussian_filter1d
 
     if int(n_scales) < 3:
         raise ValueError(f"lindeberg_thickness_3d requires n_scales >= 3, got {n_scales}")
@@ -3856,12 +3865,21 @@ def lindeberg_thickness_3d(
 
     for k, sig in enumerate(sigmas):
         sv = (sig / sx, sig / sy, sig / sz)
-        dxx = gaussian_filter(vol_c, sigma=sv, order=(2, 0, 0), mode="constant")[fg_c] / (sx * sx)
-        dyy = gaussian_filter(vol_c, sigma=sv, order=(0, 2, 0), mode="constant")[fg_c] / (sy * sy)
-        dzz = gaussian_filter(vol_c, sigma=sv, order=(0, 0, 2), mode="constant")[fg_c] / (sz * sz)
-        dxy = gaussian_filter(vol_c, sigma=sv, order=(1, 1, 0), mode="constant")[fg_c] / (sx * sy)
-        dxz = gaussian_filter(vol_c, sigma=sv, order=(1, 0, 1), mode="constant")[fg_c] / (sx * sz)
-        dyz = gaussian_filter(vol_c, sigma=sv, order=(0, 1, 1), mode="constant")[fg_c] / (sy * sz)
+        gz0 = gaussian_filter1d(vol_c, sigma=sv[2], axis=2, order=0, mode="constant")
+        gz1 = gaussian_filter1d(vol_c, sigma=sv[2], axis=2, order=1, mode="constant")
+        gz2 = gaussian_filter1d(vol_c, sigma=sv[2], axis=2, order=2, mode="constant")
+        gy0_gz0 = gaussian_filter1d(gz0, sigma=sv[1], axis=1, order=0, mode="constant")
+        gy1_gz0 = gaussian_filter1d(gz0, sigma=sv[1], axis=1, order=1, mode="constant")
+        gy2_gz0 = gaussian_filter1d(gz0, sigma=sv[1], axis=1, order=2, mode="constant")
+        gy0_gz1 = gaussian_filter1d(gz1, sigma=sv[1], axis=1, order=0, mode="constant")
+        gy1_gz1 = gaussian_filter1d(gz1, sigma=sv[1], axis=1, order=1, mode="constant")
+        gy0_gz2 = gaussian_filter1d(gz2, sigma=sv[1], axis=1, order=0, mode="constant")
+        dxx = gaussian_filter1d(gy0_gz0, sigma=sv[0], axis=0, order=2, mode="constant")[fg_c] / (sx * sx)
+        dyy = gaussian_filter1d(gy2_gz0, sigma=sv[0], axis=0, order=0, mode="constant")[fg_c] / (sy * sy)
+        dzz = gaussian_filter1d(gy0_gz2, sigma=sv[0], axis=0, order=0, mode="constant")[fg_c] / (sz * sz)
+        dxy = gaussian_filter1d(gy1_gz0, sigma=sv[0], axis=0, order=1, mode="constant")[fg_c] / (sx * sy)
+        dxz = gaussian_filter1d(gy0_gz1, sigma=sv[0], axis=0, order=1, mode="constant")[fg_c] / (sx * sz)
+        dyz = gaussian_filter1d(gy1_gz1, sigma=sv[0], axis=0, order=0, mode="constant")[fg_c] / (sy * sz)
 
         H = np.empty((n_fg, 3, 3), dtype=np.float32)
         H[:, 0, 0] = dxx
