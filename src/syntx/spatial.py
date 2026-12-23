@@ -2189,6 +2189,8 @@ __all__ = [
     "extract_ortho_slices",
     "project_to_slice",
     "safe_whichtoinvert",
+    "poisson_thickness_3d",
+    "lindeberg_thickness_3d",
 ]
 
 
@@ -3597,3 +3599,330 @@ def connected_components_3d(
     if is_torch:
         return torch.as_tensor(lbl_np, device=mask.device), num_c
     return lbl_np, num_c
+
+
+# ---------------------------------------------------------------------------
+# Split-Free Binary-Mask Thickness Primitives (Poisson Inward PDE & Lindeberg)
+# ---------------------------------------------------------------------------
+
+
+def _extract_mask_and_spacing_3d(
+    mask: Any,
+    spacing: Optional[Sequence[float]],
+    fn_name: str,
+) -> tuple[bool, np.ndarray, tuple[float, float, float]]:
+    """Extract ``(is_ants, bool_mask_3d, spacing_mm)`` while preserving physical metadata."""
+    is_ants = _is_ants_image(mask)
+    if is_ants:
+        arr_raw = mask.view() if hasattr(mask, "view") else mask.numpy()
+        sp_src = spacing if spacing is not None else mask.spacing
+    else:
+        arr_raw = _to_numpy(mask)
+        sp_src = spacing if spacing is not None else (1.0, 1.0, 1.0)
+    arr_np = np.asarray(arr_raw)
+    if arr_np.ndim != 3:
+        raise ValueError(f"{fn_name} expects a 3D mask, got shape {arr_np.shape}")
+    sp = tuple(float(s) for s in sp_src)
+    if len(sp) != 3 or any(s <= 0.0 or not np.isfinite(s) for s in sp):
+        raise ValueError(f"{fn_name} expects 3 positive finite spacings, got {sp}")
+    return is_ants, (arr_np > 0), sp
+
+
+def poisson_thickness_3d(
+    mask: Any,
+    *,
+    spacing: Optional[Sequence[float]] = None,
+    crop_margin: int = 2,
+) -> tuple[Any, Dict[str, float]]:
+    """Compute split-free inward Poisson thickness on a 3D binary mask in physical millimeters.
+
+    Solves the Dirichlet boundary-value problem ``-Delta u = 1`` inside the foreground mask
+    with ``u = 0`` outside, using the exact anisotropic 7-point physical-mm Laplacian.
+    For an infinite flat slab of thickness ``T``, ``u(z) = 0.5 * ((T/2)^2 - z^2)``, giving:
+
+    - ``T_field(x) = sqrt(8 * u(x))`` (peaks at ``T`` on the medial sheet)
+    - ``mean_equiv_mm = sqrt(12 * mean(u))`` (recovers ``T`` exactly on an infinite slab)
+
+    Parameters
+    ----------
+    mask : ants.ANTsImage or np.ndarray
+        3D binary (or positive-foreground) mask. If an ``ANTsImage`` is supplied, physical
+        spacing is read automatically and the output field preserves origin, spacing, and
+        direction via ``ants.copy_image_info``.
+    spacing : sequence of 3 floats, optional
+        Physical voxel spacing in mm (required for non-isotropic raw arrays; defaults to
+        ``mask.spacing`` for ``ANTsImage`` or ``(1.0, 1.0, 1.0)`` for arrays).
+    crop_margin : int, default 2
+        Voxel padding around the foreground bounding box for the sparse solve.
+
+    Returns
+    -------
+    thickness_field : ants.ANTsImage or np.ndarray
+        Float32 voxelwise thickness map ``sqrt(8 * u)`` in mm (zero outside foreground).
+    summary : dict[str, float]
+        Keys: ``n_voxels``, ``volume_mm3``, ``mean_equiv_mm``, ``p95_mm``, ``max_mm``,
+        ``mean_u_mm2``.
+    """
+    import warnings
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.linalg import spsolve
+
+    is_ants, fg, sp = _extract_mask_and_spacing_3d(mask, spacing, "poisson_thickness_3d")
+    out_arr = np.zeros(fg.shape, dtype=np.float32)
+    n_fg = int(fg.sum())
+    vol_mm3 = float(n_fg * sp[0] * sp[1] * sp[2])
+
+    if n_fg == 0:
+        warnings.warn(
+            "poisson_thickness_3d: empty foreground mask; returning NaN summary metrics.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        summary = {
+            "n_voxels": 0,
+            "volume_mm3": 0.0,
+            "mean_equiv_mm": float("nan"),
+            "p95_mm": float("nan"),
+            "max_mm": float("nan"),
+            "mean_u_mm2": float("nan"),
+        }
+        out_img = ants.copy_image_info(mask, ants.from_numpy(out_arr)) if is_ants else out_arr
+        return out_img, summary
+
+    coords_full = np.argwhere(fg)
+    pad = max(int(crop_margin), 1)
+    lo = np.maximum(coords_full.min(axis=0) - pad, 0)
+    hi = np.minimum(coords_full.max(axis=0) + pad + 1, np.array(fg.shape))
+    sl = (slice(int(lo[0]), int(hi[0])), slice(int(lo[1]), int(hi[1])), slice(int(lo[2]), int(hi[2])))
+    fg_c = fg[sl]
+
+    idx_map = np.full(fg_c.shape, -1, dtype=np.int32)
+    idx_map[fg_c] = np.arange(n_fg, dtype=np.int32)
+    coords = np.argwhere(fg_c)
+    ix, iy, iz = coords[:, 0], coords[:, 1], coords[:, 2]
+
+    inv_h2 = (1.0 / (sp[0] * sp[0]), 1.0 / (sp[1] * sp[1]), 1.0 / (sp[2] * sp[2]))
+    diag_val = 2.0 * (inv_h2[0] + inv_h2[1] + inv_h2[2])
+
+    rows = [np.arange(n_fg, dtype=np.int32)]
+    cols = [np.arange(n_fg, dtype=np.int32)]
+    vals = [np.full(n_fg, diag_val, dtype=np.float64)]
+
+    nx, ny, nz = fg_c.shape
+    for dx, dy, dz, w in (
+        (-1, 0, 0, inv_h2[0]),
+        (1, 0, 0, inv_h2[0]),
+        (0, -1, 0, inv_h2[1]),
+        (0, 1, 0, inv_h2[1]),
+        (0, 0, -1, inv_h2[2]),
+        (0, 0, 1, inv_h2[2]),
+    ):
+        jx, jy, jz = ix + dx, iy + dy, iz + dz
+        inb = (jx >= 0) & (jx < nx) & (jy >= 0) & (jy < ny) & (jz >= 0) & (jz < nz)
+        src = np.nonzero(inb)[0]
+        dst = idx_map[jx[src], jy[src], jz[src]]
+        ok = dst >= 0
+        if np.any(ok):
+            rows.append(src[ok])
+            cols.append(dst[ok])
+            vals.append(np.full(int(ok.sum()), -w, dtype=np.float64))
+
+    A = coo_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(n_fg, n_fg),
+    ).tocsc()
+    u = np.maximum(np.asarray(spsolve(A, np.ones(n_fg, dtype=np.float64)), dtype=np.float64), 0.0)
+
+    t_crop = np.zeros(fg_c.shape, dtype=np.float32)
+    t_crop[fg_c] = np.sqrt(8.0 * u).astype(np.float32)
+    out_arr[sl] = t_crop
+
+    mean_u = float(np.mean(u))
+    summary = {
+        "n_voxels": n_fg,
+        "volume_mm3": vol_mm3,
+        "mean_equiv_mm": float(np.sqrt(12.0 * mean_u)),
+        "p95_mm": float(np.sqrt(8.0 * np.percentile(u, 95))),
+        "max_mm": float(np.sqrt(8.0 * np.max(u))),
+        "mean_u_mm2": mean_u,
+    }
+    out_img = ants.copy_image_info(mask, ants.from_numpy(out_arr)) if is_ants else out_arr
+    return out_img, summary
+
+
+def lindeberg_thickness_3d(
+    mask: Any,
+    *,
+    spacing: Optional[Sequence[float]] = None,
+    sigma_min_mm: Optional[float] = None,
+    sigma_max_mm: float = 4.5,
+    n_scales: int = 16,
+    gamma: float = 1.0,
+) -> tuple[Any, Any, Dict[str, float]]:
+    """Compute scale-covariant Lindeberg sheet thickness on a 3D binary mask in physical mm.
+
+    Convolves the binary indicator ``M`` with physical-mm Gaussians across ``n_scales``
+    logarithmically spaced scales ``sigma in [sigma_min_mm, sigma_max_mm]`` and selects
+    ``sigma*(x) = argmax_sigma sigma^(2*gamma) * (-lambda_1(x; sigma))``, where ``lambda_1``
+    is the smallest (most negative) eigenvalue of the 3x3 physical-space Hessian.
+    For an ideal slab of thickness ``T`` and ``0 < gamma < 1.5``, the analytic peak occurs at
+    ``sigma* = T / (2 * sqrt(3 - 2*gamma))``, so ``T(x) = 2 * sqrt(3 - 2*gamma) * sigma*(x)``
+    (at ``gamma = 1.0``, ``T = 2 * sigma*``).
+
+    Parameters
+    ----------
+    mask : ants.ANTsImage or np.ndarray
+        3D binary (or positive-foreground) mask.
+    spacing : sequence of 3 floats, optional
+        Physical voxel spacing in mm (defaults to ``mask.spacing`` for ``ANTsImage``).
+    sigma_min_mm : float, optional
+        Lower Gaussian scale bound in physical mm. When ``None`` (default), uses the
+        Nyquist-safe floor ``max(0.6, max(spacing))`` to prevent sub-voxel 2nd-derivative
+        aliasing on 1 mm or anisotropic clinical scans.
+    sigma_max_mm : float, default 4.5
+        Upper Gaussian scale bound in physical mm.
+    n_scales : int, default 16
+        Number of logarithmically spaced scales (must be >= 3).
+    gamma : float, default 1.0
+        Lindeberg scale-normalization exponent (must satisfy ``0 < gamma < 1.5``).
+
+    Returns
+    -------
+    thickness_map : ants.ANTsImage or np.ndarray
+        Float32 voxelwise thickness ``2 * sqrt(3 - 2*gamma) * sigma*`` in mm (zero outside mask).
+    response_map : ants.ANTsImage or np.ndarray
+        Float32 peak scale-normalized sheet response ``max_sigma sigma^(2*gamma) * (-lambda_1)``.
+    summary : dict[str, float]
+        Keys: ``n_voxels``, ``volume_mm3``, ``mean_r2_mm``, ``mean_r1_mm``, ``median_mm``,
+        ``thickness_over_vol_cbrt``, ``sigma_min_mm``, ``gamma``.
+    """
+    import warnings
+    from scipy.ndimage import gaussian_filter
+
+    if int(n_scales) < 3:
+        raise ValueError(f"lindeberg_thickness_3d requires n_scales >= 3, got {n_scales}")
+    if not (0.0 < float(gamma) < 1.5):
+        raise ValueError(f"lindeberg_thickness_3d requires 0 < gamma < 1.5, got {gamma}")
+
+    is_ants, fg, sp = _extract_mask_and_spacing_3d(mask, spacing, "lindeberg_thickness_3d")
+    eff_sigma_min = float(sigma_min_mm) if sigma_min_mm is not None else max(0.6, float(max(sp)))
+    if not (0.0 < eff_sigma_min < float(sigma_max_mm)):
+        raise ValueError(
+            f"lindeberg_thickness_3d requires 0 < sigma_min_mm < sigma_max_mm, "
+            f"got ({eff_sigma_min}, {sigma_max_mm})"
+        )
+
+    thk_arr = np.zeros(fg.shape, dtype=np.float32)
+    resp_arr = np.zeros(fg.shape, dtype=np.float32)
+    n_fg = int(fg.sum())
+    vol_mm3 = float(n_fg * sp[0] * sp[1] * sp[2])
+
+    if n_fg == 0:
+        warnings.warn(
+            "lindeberg_thickness_3d: empty foreground mask; returning NaN summary metrics.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        summary = {
+            "n_voxels": 0,
+            "volume_mm3": 0.0,
+            "mean_r2_mm": float("nan"),
+            "mean_r1_mm": float("nan"),
+            "median_mm": float("nan"),
+            "thickness_over_vol_cbrt": float("nan"),
+            "sigma_min_mm": eff_sigma_min,
+            "gamma": float(gamma),
+        }
+        if is_ants:
+            return (
+                ants.copy_image_info(mask, ants.from_numpy(thk_arr)),
+                ants.copy_image_info(mask, ants.from_numpy(resp_arr)),
+                summary,
+            )
+        return thk_arr, resp_arr, summary
+
+    coords_full = np.argwhere(fg)
+    pad_vox = np.array([int(np.ceil(3.0 * float(sigma_max_mm) / s)) + 2 for s in sp], dtype=int)
+    lo = np.maximum(coords_full.min(axis=0) - pad_vox, 0)
+    hi = np.minimum(coords_full.max(axis=0) + pad_vox + 1, np.array(fg.shape))
+    sl = (slice(int(lo[0]), int(hi[0])), slice(int(lo[1]), int(hi[1])), slice(int(lo[2]), int(hi[2])))
+    fg_c = fg[sl]
+    vol_c = fg_c.astype(np.float32)
+
+    sigmas = np.geomspace(eff_sigma_min, float(sigma_max_mm), int(n_scales))
+    log_s = np.log(sigmas)
+    sx, sy, sz = sp
+    resp_stack = np.empty((len(sigmas), n_fg), dtype=np.float32)
+
+    for k, sig in enumerate(sigmas):
+        sv = (sig / sx, sig / sy, sig / sz)
+        dxx = gaussian_filter(vol_c, sigma=sv, order=(2, 0, 0), mode="constant")[fg_c] / (sx * sx)
+        dyy = gaussian_filter(vol_c, sigma=sv, order=(0, 2, 0), mode="constant")[fg_c] / (sy * sy)
+        dzz = gaussian_filter(vol_c, sigma=sv, order=(0, 0, 2), mode="constant")[fg_c] / (sz * sz)
+        dxy = gaussian_filter(vol_c, sigma=sv, order=(1, 1, 0), mode="constant")[fg_c] / (sx * sy)
+        dxz = gaussian_filter(vol_c, sigma=sv, order=(1, 0, 1), mode="constant")[fg_c] / (sx * sz)
+        dyz = gaussian_filter(vol_c, sigma=sv, order=(0, 1, 1), mode="constant")[fg_c] / (sy * sz)
+
+        H = np.empty((n_fg, 3, 3), dtype=np.float32)
+        H[:, 0, 0] = dxx
+        H[:, 1, 1] = dyy
+        H[:, 2, 2] = dzz
+        H[:, 0, 1] = H[:, 1, 0] = dxy
+        H[:, 0, 2] = H[:, 2, 0] = dxz
+        H[:, 1, 2] = H[:, 2, 1] = dyz
+        lam_min = np.linalg.eigvalsh(H)[:, 0]
+        resp_stack[k] = np.maximum(-lam_min * (sig ** (2.0 * float(gamma))), 0.0)
+
+    k_best = np.argmax(resp_stack, axis=0)
+    r_best = resp_stack[k_best, np.arange(n_fg)]
+
+    log_s_star = log_s[k_best].astype(np.float64)
+    interior = (k_best > 0) & (k_best < len(sigmas) - 1)
+    if np.any(interior):
+        idx_int = np.nonzero(interior)[0]
+        kb = k_best[idx_int]
+        ym = resp_stack[kb - 1, idx_int].astype(np.float64)
+        y0 = resp_stack[kb, idx_int].astype(np.float64)
+        yp = resp_stack[kb + 1, idx_int].astype(np.float64)
+        denom = ym - 2.0 * y0 + yp
+        valid = np.abs(denom) > 1e-12
+        delta = np.zeros_like(denom)
+        delta[valid] = 0.5 * (ym[valid] - yp[valid]) / denom[valid]
+        delta = np.clip(delta, -0.5, 0.5)
+        log_s_star[idx_int] += delta * (log_s[1] - log_s[0])
+
+    calib = 2.0 * np.sqrt(3.0 - 2.0 * float(gamma))
+    t_vox = calib * np.exp(log_s_star)
+
+    thk_c = np.zeros(fg_c.shape, dtype=np.float32)
+    resp_c = np.zeros(fg_c.shape, dtype=np.float32)
+    thk_c[fg_c] = t_vox.astype(np.float32)
+    resp_c[fg_c] = r_best.astype(np.float32)
+    thk_arr[sl] = thk_c
+    resp_arr[sl] = resp_c
+
+    r1 = r_best.astype(np.float64)
+    r2 = r1 * r1
+    w1_sum = float(np.sum(r1))
+    w2_sum = float(np.sum(r2))
+    mean_r1 = float(np.sum(t_vox * r1) / w1_sum) if w1_sum > 0.0 else float("nan")
+    mean_r2 = float(np.sum(t_vox * r2) / w2_sum) if w2_sum > 0.0 else float("nan")
+    cbrt_vol = vol_mm3 ** (1.0 / 3.0) if vol_mm3 > 0.0 else float("nan")
+
+    summary = {
+        "n_voxels": n_fg,
+        "volume_mm3": vol_mm3,
+        "mean_r2_mm": mean_r2,
+        "mean_r1_mm": mean_r1,
+        "median_mm": float(np.median(t_vox)),
+        "thickness_over_vol_cbrt": float(mean_r2 / cbrt_vol) if np.isfinite(mean_r2) and cbrt_vol > 0.0 else float("nan"),
+        "sigma_min_mm": eff_sigma_min,
+        "gamma": float(gamma),
+    }
+    if is_ants:
+        return (
+            ants.copy_image_info(mask, ants.from_numpy(thk_arr)),
+            ants.copy_image_info(mask, ants.from_numpy(resp_arr)),
+            summary,
+        )
+    return thk_arr, resp_arr, summary
