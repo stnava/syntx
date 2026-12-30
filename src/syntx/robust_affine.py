@@ -2861,63 +2861,113 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
 
     # 4b. self-check: the optimised pose must beat doing nothing. Baselines are the two trivial starts
     # (identity at the origin, and identity at the centre-of-mass offset), scored with the SAME objective
-    # on the same full coarse grid as the candidate search. A pose no better than either means the
-    # optimiser failed (or the pair is not registrable); that is an error, not a result.
-    with torch.no_grad():
-        coarse_dof = schedule[-1]['dof']
-        base_starts = [('Identity', np.zeros(dim)), ('Identity_FOV', t_fov)] if is_internal_fov_pair else [('Identity', np.zeros(dim)), ('Identity_CoM', t_init)]
-        if ct_tomo is not None and t_tomo_base is not None and A_tomo_base is not None:
-            base_starts = [('CT_Tomo_Scaled', t_tomo_base), ('CT_Tomo_Rigid', ct_tomo['c_anchor_m'] - ct_tomo['c_anchor_f'])] + base_starts
-        check_losses = [objective(winner, coarse_dof, coarse, full=True, sampling=1.0)]
-        base_probe = _make_path(np.eye(dim), np.zeros(dim), '_base_probe')
-        B_base_stack = torch.as_tensor(
-            np.stack([np.asarray(A_tomo_base if b_name == 'CT_Tomo_Scaled' else np.eye(dim), dtype=np.float32) for b_name, _ in base_starts], axis=0),
-            dtype=torch.float32,
-            device=device_obj,
-        )
-        t_base_stack = torch.as_tensor(
-            np.stack([np.asarray(b_t, dtype=np.float32) for _, b_t in base_starts], axis=0),
-            dtype=torch.float32,
-            device=device_obj,
-        )
-        for idx_b in range(len(base_starts)):
-            base_probe.B = B_base_stack[idx_b]
-            base_probe.t = t_base_stack[idx_b]
-            check_losses.append(objective(base_probe, coarse_dof, coarse, full=True, sampling=1.0))
-        check_vals = torch.stack(check_losses).tolist()
-        del B_base_stack, t_base_stack
-        final_coarse = float(check_vals[0])
-        baselines = {b_name: float(val) for (b_name, _), val in zip(base_starts, check_vals[1:])}
-    best_baseline = min(baselines.values())
-    def _fails(loss):
-        return not np.isfinite(loss) or loss > best_baseline + max(SELF_CHECK_TOLERANCE, SELF_CHECK_RELATIVE_TOLERANCE * abs(best_baseline))
+    # on the same full coarse grid as the candidate search. If the coarse check fails (e.g. a large-brain
+    # affine whose full-res alignment slightly shifts coarse-level MI), cross-check at a finer pyramid level
+    # before retrying or rejecting. A pose no better than doing nothing at both levels is an error, not a result.
+    coarse_dof = schedule[-1]['dof']
+    base_starts = [('Identity', np.zeros(dim)), ('Identity_FOV', t_fov)] if is_internal_fov_pair else [('Identity', np.zeros(dim)), ('Identity_CoM', t_init)]
+    if ct_tomo is not None and t_tomo_base is not None and A_tomo_base is not None:
+        base_starts = [('CT_Tomo_Scaled', t_tomo_base), ('CT_Tomo_Rigid', ct_tomo['c_anchor_m'] - ct_tomo['c_anchor_f'])] + base_starts
+    base_probe = _make_path(np.eye(dim), np.zeros(dim), '_base_probe')
+    B_base_stack = torch.as_tensor(
+        np.stack([np.asarray(A_tomo_base if b_name == 'CT_Tomo_Scaled' else np.eye(dim), dtype=np.float32) for b_name, _ in base_starts], axis=0),
+        dtype=torch.float32,
+        device=device_obj,
+    )
+    t_base_stack = torch.as_tensor(
+        np.stack([np.asarray(b_t, dtype=np.float32) for _, b_t in base_starts], axis=0),
+        dtype=torch.float32,
+        device=device_obj,
+    )
+    _baselines_cache = {}
 
-    if _fails(final_coarse):
+    def _fails_against(loss_val, best_base_val):
+        return not np.isfinite(loss_val) or loss_val > best_base_val + max(
+            SELF_CHECK_TOLERANCE, SELF_CHECK_RELATIVE_TOLERANCE * abs(best_base_val)
+        )
+
+    def _eval_self_check(path_obj, level):
+        with torch.no_grad():
+            if level not in _baselines_cache:
+                check_losses = [objective(path_obj, coarse_dof, level, full=True, sampling=1.0)]
+                for idx_b in range(len(base_starts)):
+                    base_probe.B = B_base_stack[idx_b]
+                    base_probe.t = t_base_stack[idx_b]
+                    check_losses.append(objective(base_probe, coarse_dof, level, full=True, sampling=1.0))
+                check_vals = torch.stack(check_losses).tolist()
+                loss_val = float(check_vals[0])
+                b_dict = {b_name: float(val) for (b_name, _), val in zip(base_starts, check_vals[1:])}
+                _baselines_cache[level] = (b_dict, min(b_dict.values()))
+            else:
+                loss_val = float(objective(path_obj, coarse_dof, level, full=True, sampling=1.0).item())
+        b_dict, best_b = _baselines_cache[level]
+        return loss_val, b_dict, best_b, _fails_against(loss_val, best_b)
+
+    final_coarse, baselines, _, failed_coarse = _eval_self_check(winner, coarse)
+    finer_level = None
+    final_finer = None
+    baselines_finer = None
+    failed_self_check = failed_coarse
+
+    if failed_coarse:
+        smaller_levels = [int(s['level']) for s in schedule if int(s['level']) < coarse]
+        if smaller_levels:
+            finer_candidates = [lvl for lvl in smaller_levels if lvl <= 4]
+            finer_level = max(finer_candidates) if finer_candidates else max(smaller_levels)
+            final_finer, baselines_finer, _, failed_finer = _eval_self_check(winner, finer_level)
+            failed_self_check = failed_coarse and failed_finer
+
+    if failed_self_check:
         # A multi-start can commit to a rotated start that never returns (a featureless pair: the identity is the best answer and the
         # data cannot pull a candidate back to it). Before declaring failure, run the whole schedule once from each trivial start.
         for b_name, b_t in sorted(base_starts, key=lambda kv: baselines[kv[0]]):
             B_b = A_tomo_base if b_name == 'CT_Tomo_Scaled' else np.eye(dim)
             retry, retry_pre = _run_schedule([_make_path(B_b, b_t, b_name)])
-            with torch.no_grad():
-                retry_loss = float(objective(retry, coarse_dof, coarse, full=True, sampling=1.0).item())
-            if np.isfinite(retry_loss) and retry_loss < final_coarse:
-                winner, final_coarse, pre_final = retry, retry_loss, retry_pre
-            if not _fails(final_coarse):
+            retry_coarse, _, _, retry_failed_coarse = _eval_self_check(retry, coarse)
+            retry_finer = None
+            retry_failed = retry_failed_coarse
+            if retry_failed_coarse and finer_level is not None:
+                retry_finer, _, _, retry_failed_finer = _eval_self_check(retry, finer_level)
+                retry_failed = retry_failed_coarse and retry_failed_finer
+            if (not retry_failed) or (np.isfinite(retry_coarse) and retry_coarse < final_coarse):
+                winner, final_coarse, pre_final = retry, retry_coarse, retry_pre
+                if finer_level is not None:
+                    if retry_finer is None:
+                        retry_finer, _, _, _ = _eval_self_check(retry, finer_level)
+                    final_finer = retry_finer
+                failed_self_check = retry_failed
+            if not failed_self_check:
                 break
-    if _fails(final_coarse) and pre_final is not None:
+    if failed_self_check and pre_final is not None:
         # the finest stage converged to its own optimum, which on a weak-signal pair can score worse on the coarse grid than the pose that
         # entered it; accept the pose entering the finest stage if THAT beats doing nothing
         q = _make_path(winner.B.detach().cpu().numpy(), np.zeros(dim), winner.name + '_pre_finest')
         with torch.no_grad():
             for n, v in pre_final.items():
                 getattr(q, n).copy_(v)
-        with torch.no_grad():
-            pre_loss = float(objective(q, coarse_dof, coarse, full=True, sampling=1.0).item())
-        if np.isfinite(pre_loss) and pre_loss < final_coarse:
-            winner, final_coarse = q, pre_loss
-    if _fails(final_coarse):
+        pre_coarse, _, _, pre_failed_coarse = _eval_self_check(q, coarse)
+        pre_finer = None
+        pre_failed = pre_failed_coarse
+        if pre_failed_coarse and finer_level is not None:
+            pre_finer, _, _, pre_failed_finer = _eval_self_check(q, finer_level)
+            pre_failed = pre_failed_coarse and pre_failed_finer
+        if (not pre_failed) or (np.isfinite(pre_coarse) and pre_coarse < final_coarse):
+            winner, final_coarse = q, pre_coarse
+            if finer_level is not None:
+                if pre_finer is None:
+                    pre_finer, _, _, _ = _eval_self_check(q, finer_level)
+                final_finer = pre_finer
+            failed_self_check = pre_failed
+    del B_base_stack, t_base_stack
+    if failed_self_check:
+        finer_detail = (
+            f" and loss {final_finer:.4f} at pyramid level {finer_level} ({baselines_finer})"
+            if finer_level is not None and final_finer is not None
+            else ""
+        )
         raise RobustAffineSolverError(
-            f"robust_affine: the optimised pose (loss {final_coarse:.4f} at pyramid level {coarse}) is not better "
+            f"robust_affine: the optimised pose (loss {final_coarse:.4f} at pyramid level {coarse}"
+            f"{finer_detail}) is not better "
             f"than doing nothing ({baselines}); the solver did not find a usable alignment for this pair.")
 
     # 5. export --------------------------------------------------------------------------
@@ -2973,6 +3023,15 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
             entry['final_step_mm'] = float(synced_vals[ofs + 2 * idx_s + 1])
     else:
         final_loss_val = float(final_loss_raw)
+    self_check_info = {
+        'final_loss_coarse': final_coarse,
+        'baseline_losses_coarse': baselines,
+        'coarse_level': coarse,
+    }
+    if finer_level is not None and final_finer is not None:
+        self_check_info['finer_level'] = finer_level
+        self_check_info['final_loss_finer'] = final_finer
+        self_check_info['baseline_losses_finer'] = baselines_finer
     elapsed = time.time() - t0
     return {
         'warpedmovout': warped_mov_out,
@@ -2990,7 +3049,7 @@ def _run_pytorch_affine_solver(fixed: ants.ANTsImage, moving: ants.ANTsImage, in
         'candidates_scored': [(n, s) for s, n, _, _ in scored],
         'status': 'SUCCESS',
         'solver': 'pytorch',
-        'self_check': {'final_loss_coarse': final_coarse, 'baseline_losses_coarse': baselines, 'coarse_level': coarse},
+        'self_check': self_check_info,
         'convergence': convergence_log,
     }
 
