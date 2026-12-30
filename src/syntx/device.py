@@ -7,8 +7,9 @@ logic or default a device to ``"cpu"``.
 Precedence of :func:`resolve_device`
 ------------------------------------
 1. ``requested`` (an explicit argument other than ``None`` / ``"auto"``).
-2. Environment: for registration tasks ``ANTSXMM_REG_DEVICE`` and then ``ANTSXMM_DEVICE``; for
-   every other task ``ANTSXMM_DEVICE``. A value of ``"auto"`` (or empty) falls through.
+2. Environment: for registration tasks ``ANTSXMM_REG_DEVICE``, then ``ANTSXMM_DEVICE``, then
+   ``ANTSX_DEVICE``; for every other task ``ANTSXMM_DEVICE``, then ``ANTSX_DEVICE``. A value of
+   ``"auto"`` (or empty) falls through.
 3. Automatic: ``cuda`` > ``mps`` > ``cpu``.
 
 An explicit or environment device that is not available **raises**
@@ -17,9 +18,9 @@ unknown device type raises ``ValueError``. When ``mps`` is chosen, ``PYTORCH_ENA
 is set unless the user already set that variable.
 
 The ``source`` label returned by :func:`resolve_device_with_source` is one of ``"explicit"``,
-``"env:ANTSXMM_REG_DEVICE"``, ``"env:ANTSXMM_DEVICE"``, ``"auto:cuda"``, ``"auto:mps"``,
-``"auto:cpu"``. Callers that layer their own tier (e.g. antsxmm's per-task policy) pass it as
-``requested`` and relabel the source.
+``"env:ANTSXMM_REG_DEVICE"``, ``"env:ANTSXMM_DEVICE"``, ``"env:ANTSX_DEVICE"``, ``"auto:cuda"``,
+``"auto:mps"``, ``"auto:cpu"``. Callers that layer their own tier (e.g. antsxmm's per-task policy)
+pass it as ``requested`` and relabel the source.
 """
 
 from __future__ import annotations
@@ -129,7 +130,7 @@ def resolve_device_with_source(requested: Any = None, task: str | None = None) -
     if explicit is not None:
         dev, source = _validated(explicit, "explicit"), "explicit"
     else:
-        env_names = ["ANTSXMM_DEVICE"]
+        env_names = ["ANTSXMM_DEVICE", "ANTSX_DEVICE"]
         if task is not None and str(task).lower() in REGISTRATION_TASKS:
             env_names.insert(0, "ANTSXMM_REG_DEVICE")
         dev = source = None  # type: ignore[assignment]

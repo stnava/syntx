@@ -12,7 +12,7 @@ from syntx.contract import ComputeContext
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    for name in ("ANTSXMM_DEVICE", "ANTSXMM_REG_DEVICE"):
+    for name in ("ANTSXMM_DEVICE", "ANTSXMM_REG_DEVICE", "ANTSX_DEVICE"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -148,3 +148,20 @@ def test_motion_correction_forwards_device(monkeypatch):
     assert res["summary"]["device"] == "cpu"
     with pytest.raises(D.DeviceUnavailableError):
         syntx.motion_correction(vol, backend="pytorch_batched", device="mps")
+
+
+def test_antsx_device_fallback_and_precedence(monkeypatch):
+    _fake(monkeypatch, cuda=False, mps=True)
+    monkeypatch.setenv("ANTSX_DEVICE", "cpu")
+    assert D.resolve_device_with_source() == ("cpu", "env:ANTSX_DEVICE")
+    assert D.resolve_device_with_source(task="syn") == ("cpu", "env:ANTSX_DEVICE")
+
+    # ANTSXMM_DEVICE overrides ANTSX_DEVICE
+    monkeypatch.setenv("ANTSXMM_DEVICE", "mps")
+    assert D.resolve_device_with_source() == ("mps", "env:ANTSXMM_DEVICE")
+    assert D.resolve_device_with_source(task="syn") == ("mps", "env:ANTSXMM_DEVICE")
+
+    # ANTSXMM_REG_DEVICE overrides both for registration tasks
+    monkeypatch.setenv("ANTSXMM_REG_DEVICE", "cpu")
+    assert D.resolve_device_with_source(task="syn") == ("cpu", "env:ANTSXMM_REG_DEVICE")
+    assert D.resolve_device_with_source() == ("mps", "env:ANTSXMM_DEVICE")
